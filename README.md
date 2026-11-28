@@ -155,8 +155,9 @@ npm run dev
 1. 进入“设置 > 更新”页面。
 2. 点击“GitHub 仓库首页”可打开项目主页。
 3. 点击“检查更新”会读取 GitHub Releases 最新正式版本。
-4. 如果发现新版本且 Release 中包含便携版 exe 和对应 `.sha256`，可以点击“开始更新”。
-5. 开始更新后，主程序会先下载新版 exe 和 `.sha256` 并显示进度；校验和数据保存通过后再生成/调用 `KewuToolboxUpdater.ps1` 与 `KewuToolboxUpdater.cmd`。主程序退出后，更新脚本替换 exe 并重启；主程序未正常退出时会中止更新。
+4. 如果发现新版本且 Release 中包含对应发行方式的 exe 和 `.sha256`，可以点击“开始更新”。下载完成后会先校验文件并保存当前数据。
+5. 便携版在主程序退出后由更新脚本替换 exe 并重启；主程序未正常退出时会中止更新。安装版下载 `setup.exe` 并打开安装向导，由用户完成安装。
+6. 2.4.0 的旧更新器仍会下载便携版程序，可继续尝试从软件内升级到 2.5.0；新版启动时会识别保留 NSIS 卸载器的旧安装目录并迁移数据，后续更新按安装版处理。旧更新器在无写权限或含中文的程序路径下可能失败，此时退出软件后运行 2.5.0 的安装包完成升级。
 
 ---
 
@@ -186,7 +187,7 @@ npm run build:portable
 # 打 macOS 便携版 ZIP（需在 macOS 上执行）
 npm run build:mac:portable
 
-# 一键交付构建（按当前系统打包便携版 + 插件压缩包 + sha256）
+# 一键交付构建（Windows 安装包和便携版、插件压缩包及 sha256）
 npm run build:deliver
 ```
 
@@ -246,11 +247,11 @@ npm run build:deliver
 `build-deliver.ps1` 会执行：
 1. 清空 `release`（避免上次残留）。
 2. 构建前端 `dist`。
-3. 按当前系统构建便携包：
+3. 按当前系统构建应用包：
    - Windows 主机：构建 `portable.exe` 和 NSIS `setup.exe`
    - macOS 主机：构建 `mac-portable.zip`
    - Windows 交付构建会跳过 `winCodeSign` 资源编辑步骤，避免普通权限环境下解压符号链接失败。
-4. 复制便携包 + 插件目录到 `release/deliver/`，并生成 `browser-extension.zip` 与 `vscode-extension.zip`。
+4. 复制应用包及插件目录到 `release/deliver/`，并生成 `browser-extension.zip` 与 `vscode-extension.zip`。
 5. 为所有交付文件生成 `.sha256`。
 6. 删除其他非交付文件。
 
@@ -278,7 +279,7 @@ npm run build:deliver
 - 如果说明文件中没有 `Full Changelog:`，工作流会自动追加上一版本到当前版本的对比链接。
 - 正式版本及其 tag/资产不可变。同版本 tag 已存在时只做 CI 检查，不覆盖发布；发布前必须递增 `package.json` 版本号。所有资产先上传到草稿，完整成功后才对外发布。
 - 如果同版本 Release 不存在，会创建新的 GitHub Release。
-- 自动更新至少需要 Release 中包含：
+- 便携版自动更新需要 Release 中包含以下文件；安装版对应使用 `setup.exe` 及其 `.sha256`：
   - `KewuToolbox-<version>-portable.exe`
   - `KewuToolbox-<version>-portable.exe.sha256`
 
@@ -290,17 +291,15 @@ npm run build:deliver
 
 运行策略：
 - 开发环境默认在用户目录下的 `state-data\kewu-toolbox.sqlite`。
-- 打包后固定使用 EXE 同级目录：`.\data\state-data\kewu-toolbox.sqlite`（不再回退到 `%APPDATA%`）。
+- Windows 安装版使用 `%LOCALAPPDATA%\KewuToolbox\data\state-data\kewu-toolbox.sqlite`，数据位于安装目录之外，避免安装升级或卸载时误删。首次启动会迁移旧安装目录中的数据；迁移失败时中止启动并保留源文件。
+- 便携版使用 EXE 同级目录：`.\data\state-data\kewu-toolbox.sqlite`。
 - 旧版 `app-state.json` 或分片 JSON 会作为迁移来源保留，首次启动新版时会自动写入 SQLite；也可在“设置 > 数据库”手动执行迁移。
 
 附加文件：
-- `.\data\storage-config.json`：保存你在“设置”里改过的数据目录路径。
-- 打包版 Electron 运行期文件（缓存/会话/日志/崩溃转储）也会写入：
-  - `.\data\electron-runtime\user-data\`
-  - `.\data\electron-runtime\session-data\`
-  - `.\data\electron-runtime\logs\`
-  - `.\data\electron-runtime\crash-dumps\`
+- 数据根目录中的 `storage-config.json` 保存你在“设置”里改过的数据目录路径；数据库指向安装目录外的自定义位置时继续使用该位置。
+- Electron 缓存、会话、日志和崩溃转储：便携版保存在 `data/electron-runtime/`，Windows 安装版保存在 `%LOCALAPPDATA%\KewuToolbox\runtime/`。
+- 安装升级备份及恢复清单保存在 `%LOCALAPPDATA%\KewuToolbox\migration-backups/`；多份旧安装数据会分别保留，已有稳定库与未迁移旧库冲突时中止升级，不自动覆盖。新卸载器删除主程序及卸载器，保留数据和其余目录文件。
 
 ### 7. 浏览器扩展版本
 
-扩展版本在 `browser-extension/manifest.json` 和 `vscode-extension/package.json` 的 `version` 字段中维护，当前为 `1.0.4`。插件版本不跟随主程序版本自动同步，兼容范围分别维护在 `browser-extension/COMPATIBILITY.md` 和 `vscode-extension/COMPATIBILITY.md`。
+扩展版本在 `browser-extension/manifest.json` 和 `vscode-extension/package.json` 的 `version` 字段中维护，当前为 `1.1.0`。升级后需重新加载插件，并在“设置 > 插件”复制地址和密钥进行配对。插件版本不跟随主程序版本自动同步，兼容范围分别维护在 `browser-extension/COMPATIBILITY.md` 和 `vscode-extension/COMPATIBILITY.md`。

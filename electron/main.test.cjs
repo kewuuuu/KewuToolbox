@@ -660,3 +660,84 @@ test('unknown focus gaps preserve continuity but are excluded from newly recorde
   assert.equal(records.reduce((total,row)=>total+row.durationSeconds,0),7);
   assert.equal(run('appState.windowStats[0].focusSeconds'),7);
 });
+
+test('updater commands keep Unicode and shell metacharacters literal across PowerShell and the diagnostic batch', {skip:process.platform !== 'win32'}, () => {
+  const {context,run}=loadMain();
+  const {spawnSync}=require('node:child_process');
+  const os=require('node:os');
+  const temporaryRoot=fs.mkdtempSync(path.join(os.tmpdir(), "kewu updater 中文 % & ' $ ` "));
+  const fixturePath=path.join(temporaryRoot,"fixture 中文 % & ' $ `.ps1");
+  const capturedPath=path.join(temporaryRoot,'captured.json');
+  const options={
+    ps1Path:fixturePath,
+    processId:12345,
+    targetPath:path.join(temporaryRoot,"程序 %TEMP% & ' $HOME ` [原版].exe"),
+    downloadedPath:path.join(temporaryRoot,"下载 %PATH% & ' $(whoami) ` [新版].download"),
+    expectedSha256:'a1'.repeat(32),
+  };
+  try {
+    // This fixture only records arguments. It never launches, replaces, or deletes an application.
+    fs.writeFileSync(fixturePath,`param([int]$ProcessId, [string]$TargetPath, [string]$DownloadedPath, [string]$ExpectedSha256)
+$captured = @{ processId = $ProcessId; targetPath = $TargetPath; downloadedPath = $DownloadedPath; expectedSha256 = $ExpectedSha256 }
+[System.IO.File]::WriteAllText((Join-Path $PSScriptRoot 'captured.json'), ($captured | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+`,'utf8');
+    context.updaterOptions=options;
+    const args=Array.from(run('getUpdaterPowerShellArguments(updaterOptions)'));
+    const batch=run('getUpdaterCommandContent(updaterOptions)');
+    assert.equal(/[^\x00-\x7f]/.test(batch),false);
+    assert.match(batch,/setlocal DisableDelayedExpansion/);
+    const encodedIndex=args.indexOf('-EncodedCommand');
+    assert.ok(encodedIndex>=0);
+    assert.ok(batch.includes(`-EncodedCommand ${args[encodedIndex+1]}`));
+    const expected={processId:options.processId,targetPath:options.targetPath,downloadedPath:options.downloadedPath,expectedSha256:options.expectedSha256};
+    const runFixture=(file,argumentsList,input)=>{
+      const result=spawnSync(file,argumentsList,{input,encoding:'utf8',windowsHide:true,timeout:15000});
+      assert.ifError(result.error);
+      assert.equal(result.status,0,`${result.stdout}\n${result.stderr}`);
+      assert.deepEqual(JSON.parse(fs.readFileSync(capturedPath,'utf8')),expected);
+      fs.unlinkSync(capturedPath);
+    };
+    runFixture('powershell.exe',args);
+    runFixture('cmd.exe',['/d','/v:off','/q'],batch);
+  } finally {
+    // Delete only the exact directory returned by mkdtemp, after checking its parent.
+    assert.equal(path.dirname(path.resolve(temporaryRoot)),path.resolve(os.tmpdir()));
+    fs.rmSync(temporaryRoot,{recursive:true,force:true});
+  }
+});
+
+test('portable update launches PowerShell directly with encoded arguments and a literal working directory', async () => {
+  const {context,run,timers}=loadMain();
+  const child=new EventEmitter();
+  let unreferenced=false;
+  child.unref=()=>{unreferenced=true;};
+  let spawned;
+  const targetPath=path.join('C:/portable 中文 & %TEMP%',"Kewu ' $ `.exe");
+  const ps1Path=path.join(path.dirname(targetPath),"updater 中文 & %TEMP% ' $ `.ps1");
+  context.targetFixturePath=targetPath;
+  context.updaterFixturePath=ps1Path;
+  context.captureUpdaterSpawn=(file,args,options)=>{spawned={file,args:Array.from(args),options};return child;};
+  run(`app.isPackaged=true;resolveCurrentExecutablePath=()=>targetFixturePath;getUpdateDistribution=()=> 'portable';
+    fs.rmSync=()=>{};fs.readFileSync=()=> 'a'.repeat(64);
+    downloadUpdateFile=async()=>{};getFileSha256Hex=async()=> 'a'.repeat(64);
+    ensurePortableUpdater=()=>({ok:true,ps1Path:updaterFixturePath});childProcess.spawn=captureUpdaterSpawn;`);
+  const pending=run('performPortableUpdate({assetUrl:GITHUB_REPO_URL+"/releases/download/v3/KewuToolbox-3-portable.exe",sha256Url:GITHUB_REPO_URL+"/releases/download/v3/KewuToolbox-3-portable.exe.sha256",assetName:"KewuToolbox-3-portable.exe"})');
+  for(let index=0;index<30&&!spawned;index+=1)await Promise.resolve();
+  assert.ok(spawned,'verified portable download should start the updater');
+  assert.equal(spawned.file,'powershell.exe');
+  assert.equal(spawned.options.cwd,path.dirname(targetPath));
+  assert.equal(spawned.options.shell,undefined);
+  assert.equal(spawned.options.detached,true);
+  assert.equal(spawned.options.windowsHide,true);
+  const encodedIndex=spawned.args.indexOf('-EncodedCommand');
+  assert.ok(encodedIndex>=0);
+  assert.equal(spawned.args.includes('-File'),false);
+  const command=Buffer.from(spawned.args[encodedIndex+1],'base64').toString('utf16le');
+  const literal=value=>`'${value.replace(/'/g,"''")}'`;
+  assert.ok(command.startsWith(`& ${literal(ps1Path)} `));
+  assert.ok(command.includes(`-TargetPath ${literal(targetPath)} `));
+  child.emit('spawn');
+  assert.equal((await pending).ok,true);
+  assert.equal(unreferenced,true);
+  assert.equal(timers.length,1);
+});

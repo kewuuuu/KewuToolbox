@@ -9,6 +9,7 @@ const {createReportWorkerClient} = require('./report-worker-client.cjs');
 const {mergeRowsById,formatSecondsForRenderer} = require('./report-model.cjs').helpers;
 const { createDirectoryLockManager } = require('./directory-instance-lock.cjs');
 const { readPairing, savePreferredPort, authorizeBridgeRequest } = require('./plugin-pairing.cjs');
+const {isInstalledDirectory,getInstalledPaths,needsInstalledMigration,migrateInstalledData} = require('./installed-data.cjs');
 const {
   SQLITE_FILE_NAME,
   createSqliteStateStore,
@@ -155,6 +156,7 @@ let appTray = null;
 let forceQuitRequested = false;
 let isHandlingCloseDecision = false;
 let portableUpdateInFlight = false;
+let startupDataPathError = null;
 
 /** @type {import('../src/types').AppState} */
 let appState = createEmptyState();
@@ -373,10 +375,18 @@ function resolvePackagedExecutableDir() {
 }
 
 function getPackagedDataDir() {
+  const directory=resolvePackagedExecutableDir();
+  if (process.platform === 'win32' && isInstalledDirectory(directory,fs)) {
+    return getInstalledPaths(directory,process.env.LOCALAPPDATA,fs).data;
+  }
   return path.join(resolvePackagedExecutableDir(), PORTABLE_DATA_DIR_NAME);
 }
 
 function getPackagedRuntimeDir() {
+  const directory=resolvePackagedExecutableDir();
+  if (process.platform === 'win32' && isInstalledDirectory(directory,fs)) {
+    return getInstalledPaths(directory,process.env.LOCALAPPDATA,fs).runtime;
+  }
   return path.join(getPackagedDataDir(), PACKAGED_RUNTIME_DIR_NAME);
 }
 
@@ -719,7 +729,8 @@ function getPreviousDefaultStateFilePath() {
   return path.join(getPackagedDataDir(), LEGACY_STATE_FILE_NAME);
 }
 
-configurePackagedRuntimePaths();
+try { configurePackagedRuntimePaths(); }
+catch (error) { startupDataPathError=error; }
 
 function loadStorageConfig() {
   const config = readJsonSafe(getStorageConfigPath());
@@ -5350,9 +5361,9 @@ function pickPortableUpdateAssets(release) {
 
 function getUpdateDistribution() {
   if (process.platform !== 'win32') return 'unsupported';
-  if (process.env.PORTABLE_EXECUTABLE_FILE) return 'portable';
   const executable = resolveCurrentExecutablePath();
-  if (app.isPackaged && executable && fs.existsSync(path.join(path.dirname(executable),'Uninstall KewuToolbox.exe'))) return 'installed';
+    if (app.isPackaged && executable && isInstalledDirectory(path.dirname(executable),fs)) return 'installed';
+    if (process.env.PORTABLE_EXECUTABLE_FILE) return 'portable';
   return 'portable';
 }
 
@@ -5723,23 +5734,23 @@ try {
 `;
 }
 
-function escapeBatchArgument(value) {
-  return `"${String(value ?? '').replace(/%/g, '%%').replace(/"/g, '""')}"`;
+function getUpdaterPowerShellArguments(options) {
+  const literal = value => `'${String(value ?? '').replace(/'/g, "''")}'`;
+  const scriptPath = options?.ps1Path || path.join(path.dirname(options.targetPath), UPDATER_PS1_NAME);
+  const command = `& ${literal(scriptPath)} -ProcessId ${literal(options?.processId)} -TargetPath ${literal(options?.targetPath)} -DownloadedPath ${literal(options?.downloadedPath)} -ExpectedSha256 ${literal(options?.expectedSha256)}`;
+  return ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')];
 }
 
 function getUpdaterCommandContent(options) {
-  const processId = String(options?.processId || '');
-  const targetPath = escapeBatchArgument(options?.targetPath);
-  const downloadedPath = escapeBatchArgument(options?.downloadedPath);
-  const expectedSha256 = escapeBatchArgument(options?.expectedSha256);
-
-  return `@echo off\r\nsetlocal\r\ncd /d "%~dp0"\r\necho [%date% %time%] cmd started >> "%~dp0KewuToolboxUpdater.launch.log"\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0${UPDATER_PS1_NAME}" -ProcessId ${processId} -TargetPath ${targetPath} -DownloadedPath ${downloadedPath} -ExpectedSha256 ${expectedSha256} >> "%~dp0KewuToolboxUpdater.launch.log" 2>&1\r\necho [%date% %time%] powershell exit %errorlevel% >> "%~dp0KewuToolboxUpdater.launch.log"\r\nexit /b %errorlevel%\r\n`;
+  // Keep the batch file ASCII: CMD must never decode or expand user paths.
+  const argumentsText = getUpdaterPowerShellArguments(options).join(' ');
+  return `@echo off\r\nsetlocal DisableDelayedExpansion\r\npowershell.exe ${argumentsText}\r\nexit /b %errorlevel%\r\n`;
 }
 
 function ensurePortableUpdater(executableDir, options) {
   const ps1Path = path.join(executableDir, UPDATER_PS1_NAME);
   const cmdPath = path.join(executableDir, UPDATER_CMD_NAME);
-  const cmdContent = getUpdaterCommandContent(options);
+  const cmdContent = getUpdaterCommandContent({ ...options, ps1Path });
   try {
     fs.writeFileSync(ps1Path, getUpdaterScriptContent(), 'utf8');
     fs.writeFileSync(cmdPath, cmdContent, 'utf8');
@@ -5933,13 +5944,11 @@ async function performPortableUpdate(payload) {
   try {
     await new Promise((resolve, reject) => {
       const child = childProcess.spawn(
-      'cmd.exe',
-      [
-        '/d',
-        '/s',
-        '/c',
-        updater.cmdPath,
-      ],
+      'powershell.exe',
+      getUpdaterPowerShellArguments({
+        processId: process.pid, ps1Path: updater.ps1Path,
+        targetPath, downloadedPath: downloadPath, expectedSha256,
+      }),
       {
         cwd: executableDir,
         detached: true,
@@ -6789,6 +6798,20 @@ function createWindow(options = {}) {
 }
 
 app.whenReady().then(async () => {
+  try {
+    if (startupDataPathError) throw startupDataPathError;
+    const directory=resolvePackagedExecutableDir();
+    if (app.isPackaged && process.platform === 'win32' && isInstalledDirectory(directory,fs)) {
+      const paths=getInstalledPaths(directory,process.env.LOCALAPPDATA,fs);
+      if (needsInstalledMigration(directory,paths,fs)) {
+        const script=path.join(process.resourcesPath,'data-migration','kewu-install-data.ps1');
+        await migrateInstalledData({directory,paths,script});
+      }
+    }
+  } catch (error) {
+    dialog.showErrorBox('数据迁移未完成，已停止启动',error.message);
+    app.exit(1);return;
+  }
   loadStorageConfig();
   await initializeSqliteEngine();
   try { getSqliteStateStore(getStatePath()); }

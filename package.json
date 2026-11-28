@@ -149,12 +149,17 @@
       "artifactName": "KewuToolbox-${version}.${ext}",
       "extraResources": [
         {
+          "from": "build/nsis/kewu-install-data.ps1",
+          "to": "data-migration/kewu-install-data.ps1"
+        },
+        {
           "from": "native/clipboard-listener/target/release/kewu-clipboard-listener.exe",
           "to": "native/kewu-clipboard-listener.exe"
         }
       ]
     },
     "nsis": {
+      "include": "build/nsis/data-protection.nsh",
       "artifactName": "KewuToolbox-${version}-setup.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
