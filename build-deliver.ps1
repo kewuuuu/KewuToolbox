@@ -59,7 +59,7 @@ if ($isWindowsHost) {
   if ($LASTEXITCODE -ne 0) { throw 'Native clipboard component build failed.' }
   npm run rebuild:native
   if ($LASTEXITCODE -ne 0) { throw 'Electron native dependency rebuild failed.' }
-  npx electron-builder --win portable nsis --config.win.signAndEditExecutable=false
+  npx electron-builder --win portable nsis --publish never --config.win.signAndEditExecutable=false
   if ($LASTEXITCODE -ne 0) {
     throw "Build failed. Windows packaging exited with code $LASTEXITCODE"
   }
