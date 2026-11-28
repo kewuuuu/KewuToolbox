@@ -1,11 +1,12 @@
 import type { AppState, AppUserState } from '@/types';
+import type { ArchiveGroup, CollectionMap, CollectionName, CollectionPage, CollectionQuery, ScheduledWork } from './collections';
 import type { MonitoringDerivedRow, MonitoringDerivedTagStat } from '@/lib/analyticsReadModel';
 
 declare global {
   interface SetDataFilePathResult {
     ok: boolean;
     path?: string;
-    error?: 'invalid_path' | 'path_not_writable' | 'invalid_json' | 'create_failed';
+    error?: 'invalid_path' | 'path_not_writable' | 'invalid_json' | 'create_failed' | 'DATA_DIRECTORY_LOCKED';
     requiresCreate?: boolean;
     existed?: boolean;
     created?: boolean;
@@ -31,6 +32,7 @@ declare global {
     repositoryUrl?: string;
     updateSource?: 'github_api' | 'github_redirect' | string;
     apiFailureDetail?: string;
+    distribution?: 'portable' | 'installed' | 'unsupported';
   }
 
   interface StartPortableUpdateResult {
@@ -102,10 +104,12 @@ declare global {
       heatmap: Array<{ date: string; seconds: number; minutes: number }>;
       hourly: {
         category: {
+          bucketSeconds?: number;
           data: Array<Record<string, string | number>>;
           series: Array<{ key: string; name: string }>;
         };
         window: {
+          bucketSeconds?: number;
           data: Array<Record<string, string | number>>;
           series: Array<{ key: string; name: string }>;
         };
@@ -251,10 +255,21 @@ declare global {
     desktopApi?: {
       isElectron: boolean;
       getState: () => Promise<AppState>;
+      queryCollection: <K extends CollectionName>(payload: CollectionQuery & { collection: K }) => Promise<CollectionPage<CollectionMap[K]>>;
+      getCollectionItem: <K extends CollectionName>(payload: { collection: K; id: string; expectedDataDirectoryPath?: string }) => Promise<{ ok: boolean; item: CollectionMap[K] | null }>;
+      mutateCollection: (payload: { collection: CollectionName; operation: 'upsert' | 'patch' | 'delete' | 'complete' | 'deleteArchiveGroup' | 'updateArchiveInsight'; item?: CollectionMap[CollectionName]; changes?: Record<string, unknown>; id?: string; text?: string; expectedDataDirectoryPath?: string; requestId?: string }) => Promise<{ ok: boolean; item?: CollectionMap[CollectionName]; error?: string }>;
+      flushCollectionMutations: (operations: Array<Parameters<NonNullable<Window['desktopApi']>['mutateCollection']>[0]>) => { ok: boolean; error?: string };
+      queryArchiveGroups: (payload: CollectionQuery) => Promise<CollectionPage<ArchiveGroup>>;
+      onCollectionChanged: (callback: (payload: { collections: CollectionName[] }) => void) => () => void;
+      getScheduledWork: (payload?: { nowMs?: number; expectedDataDirectoryPath?: string }) => Promise<ScheduledWork>;
+      getFocusTotals: (payload: { startMs: number; endMs: number }) => Promise<{ ok: boolean; totals: Array<{ classificationKey: string; seconds: number }> }>;
+      getPluginPairing: () => Promise<{ ok: boolean; endpoint: string; token: string; permissions: string[] }>;
+      rotatePluginPairingToken: () => Promise<{ ok: boolean; endpoint: string; token: string; permissions: string[] }>;
       getActivityData: (payload: {
         startMs: number;
         endMs: number;
         limit?: number;
+        include?: Array<'sessions' | 'processTimeline' | 'inputActivityTimeline'>;
       }) => Promise<ActivityDataResult>;
       getActivityDateKeys: () => Promise<string[]>;
       getAnalyticsSummary: (payload: {
@@ -297,12 +312,14 @@ declare global {
         createIfMissing?: boolean;
       }) => Promise<SetDataFilePathResult>;
       selectDataFilePath: () => Promise<string | null>;
-      saveUserState: (partial: Partial<AppUserState>) => Promise<{ ok: boolean }>;
+      saveUserState: (partial: Partial<AppUserState>, meta?: { expectedDataDirectoryPath?: string }) => Promise<{ ok: boolean }>;
+      flushUserState: (partial: Partial<AppUserState>, meta?: { expectedDataDirectoryPath?: string }) => { ok: boolean };
       mergeRecordsByWhitelist: () => Promise<{ ok: boolean; changedCount: number; state: AppState }>;
       clearAllData: () => Promise<AppState>;
       clearDiagnosticLogs: () => Promise<{ ok: boolean }>;
       notify: (payload: { title: string; body?: string }) => Promise<{ ok: boolean; error?: string }>;
       shutdownSystem: (payload: {
+        expectedDataDirectoryPath?: string;
         taskId: string;
         title: string;
         stamp: string;
@@ -322,7 +339,7 @@ declare global {
         history?: ClipboardSnapshot[];
       }) => void) => () => void;
       onUpdateProgress: (callback: (progress: UpdateProgressEvent) => void) => () => void;
-      onState: (callback: (nextState: AppState) => void) => () => void;
+      onState: (callback: (nextState: AppState, meta?: { replace?: boolean; collectionsChanged?: CollectionName[] }) => void) => () => void;
     };
   }
 }

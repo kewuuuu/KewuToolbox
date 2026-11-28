@@ -1,3 +1,7 @@
+import { ListPagination } from '@/components/ListPagination';
+import { useListPagination } from '@/hooks/useListPagination';
+import { useArchiveGroups } from '@/hooks/useCollection';
+import { CollectionStatus } from '@/components/CollectionStatus';
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ChevronRight, Trash2 } from 'lucide-react';
@@ -5,7 +9,8 @@ import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { useAppState } from '@/store/AppContext';
+import { useAppUserState } from '@/store/AppContext';
+import { toast } from 'sonner';
 import { TodoArchiveRecord } from '@/types';
 
 function buildLegacyArchiveRecord(task: {
@@ -28,7 +33,7 @@ function buildLegacyArchiveRecord(task: {
 }
 
 export default function ArchiveListPage() {
-  const { state, deleteArchiveGroup } = useAppState();
+  const { state, deleteArchiveGroup } = useAppUserState();
   const navigate = useNavigate();
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
 
@@ -44,6 +49,7 @@ export default function ArchiveListPage() {
   }, [state.archives, state.todos]);
 
   const groups = useMemo(() => {
+    const tasksById = new Map(state.todos.map(task => [task.id, task]));
     const grouped = archiveRecords.reduce((map, record) => {
       const records = map.get(record.taskId) || [];
       records.push(record);
@@ -56,7 +62,7 @@ export default function ArchiveListPage() {
         const sortedRecords = [...records].sort(
           (a, b) => new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime(),
         );
-        const task = state.todos.find(item => item.id === taskId);
+        const task = tasksById.get(taskId);
         return {
           taskId,
           title: sortedRecords[0]?.title || task?.title || '未命名任务',
@@ -69,17 +75,26 @@ export default function ArchiveListPage() {
       .sort((a, b) => new Date(b.lastCompleted).getTime() - new Date(a.lastCompleted).getTime());
   }, [archiveRecords, state.todos]);
 
-  const confirmDelete = () => {
+  const localPagination = useListPagination(groups);
+  const remotePagination = useArchiveGroups();
+  const pagination = window.desktopApi?.isElectron ? remotePagination : localPagination;
+
+  const confirmDelete = async () => {
     if (!deleteConfirm) {
       return;
     }
-    deleteArchiveGroup(deleteConfirm);
-    setDeleteConfirm(null);
+    try {
+      await deleteArchiveGroup(deleteConfirm);
+      setDeleteConfirm(null);
+    } catch {
+      toast.error('删除归档失败，请重试');
+    }
   };
 
   return (
     <DashboardLayout pageTitle="归档列表">
       <div className="max-w-4xl mx-auto space-y-3">
+        {window.desktopApi?.isElectron && <CollectionStatus {...remotePagination} />}
         <div>
           <h2 className="text-lg font-semibold text-foreground">归档记录</h2>
           <p className="text-xs text-muted-foreground mt-1">
@@ -87,7 +102,7 @@ export default function ArchiveListPage() {
           </p>
         </div>
 
-        {groups.length === 0 ? (
+        {pagination.total === 0 && !remotePagination.loading ? (
           <Card className="p-8 bg-card border-border text-center">
             <p className="text-sm font-medium text-foreground">暂无归档记录</p>
             <p className="text-xs text-muted-foreground mt-2">
@@ -95,7 +110,7 @@ export default function ArchiveListPage() {
             </p>
           </Card>
         ) : (
-          groups.map(group => (
+          pagination.pageItems.map(group => (
             <Card
               key={group.taskId}
               className="p-4 bg-card border-border hover:border-primary/30 transition-colors cursor-pointer"
@@ -140,6 +155,8 @@ export default function ArchiveListPage() {
             </Card>
           ))
         )}
+
+        <ListPagination {...pagination} />
 
         <Dialog open={deleteConfirm !== null} onOpenChange={() => setDeleteConfirm(null)}>
           <DialogContent className="bg-card border-border">

@@ -54,10 +54,14 @@ $builtTargets = @()
 
 Write-Host 'Step 3/6: Build portable packages...'
 if ($isWindowsHost) {
-  Write-Host 'Building Windows portable EXE...'
-  npm run package:portable:win -- --config.win.signAndEditExecutable=false
+  Write-Host 'Building Windows portable EXE and NSIS installer...'
+  npm run build:clipboard-listener
+  if ($LASTEXITCODE -ne 0) { throw 'Native clipboard component build failed.' }
+  npm run rebuild:native
+  if ($LASTEXITCODE -ne 0) { throw 'Electron native dependency rebuild failed.' }
+  npx electron-builder --win portable nsis --config.win.signAndEditExecutable=false
   if ($LASTEXITCODE -ne 0) {
-    throw "Build failed. npm run package:portable:win exited with code $LASTEXITCODE"
+    throw "Build failed. Windows packaging exited with code $LASTEXITCODE"
   }
   $builtTargets += 'windows'
 } else {
@@ -99,6 +103,16 @@ $portableExe = Get-ChildItem -LiteralPath $releaseDir -File -Filter 'KewuToolbox
   Select-Object -First 1
 if ($portableExe) {
   Copy-Item -LiteralPath $portableExe.FullName -Destination (Join-Path $deliverDir $portableExe.Name) -Force
+}
+
+$setupExe = Get-ChildItem -LiteralPath $releaseDir -File -Filter 'KewuToolbox-*-setup.exe' -ErrorAction SilentlyContinue |
+  Sort-Object LastWriteTime -Descending |
+  Select-Object -First 1
+if ($isWindowsHost -and (-not $setupExe -or -not $portableExe)) {
+  throw 'Both portable and setup executables are required for Windows delivery.'
+}
+if ($setupExe) {
+  Copy-Item -LiteralPath $setupExe.FullName -Destination (Join-Path $deliverDir $setupExe.Name) -Force
 }
 
 $portableMacZip = Get-ChildItem -LiteralPath $releaseDir -File -Filter 'KewuToolbox-*-mac-portable.zip' -ErrorAction SilentlyContinue |

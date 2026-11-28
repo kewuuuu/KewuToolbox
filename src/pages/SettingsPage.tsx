@@ -2,6 +2,7 @@ import { ChangeEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from
 import { useSearchParams } from 'react-router-dom';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { useAppState } from '@/store/AppContext';
+import { flushCollectionWrites } from '@/lib/collectionRepository';
 import { ProcessBlacklistRule, ProcessWhitelistRule, SoundBalanceCache } from '@/types';
 import {
   analyzeSoundFileLoudness,
@@ -14,6 +15,8 @@ import {
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { CommitInput } from '@/components/CommitInput';
+import { version as packageVersion } from '../../package.json';
 import { Switch } from '@/components/ui/switch';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -172,7 +175,8 @@ export default function SettingsPage() {
     addSoundFile,
     updateSoundFile,
     deleteSoundFile,
-  } = useAppState();
+    flushUserEdits,
+  } = useAppState({ includeRuntime: false });
   const [searchParams, setSearchParams] = useSearchParams();
   const [pendingCreatePath, setPendingCreatePath] = useState('');
   const [isChangingDataPath, setIsChangingDataPath] = useState(false);
@@ -180,10 +184,29 @@ export default function SettingsPage() {
   const [isClearingLogs, setIsClearingLogs] = useState(false);
   const [isMergingWhitelistRecords, setIsMergingWhitelistRecords] = useState(false);
   const [applyingBalanceEventType, setApplyingBalanceEventType] = useState<SoundEventType | null>(null);
-  const [appVersion, setAppVersion] = useState('0.0.0');
+  const [appVersion, setAppVersion] = useState(packageVersion);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [isStartingUpdate, setIsStartingUpdate] = useState(false);
   const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [pluginPairing, setPluginPairing] = useState<{ endpoint: string; token: string; permissions: string[] } | null>(null);
+  const [pairingVisible, setPairingVisible] = useState(false);
+  const loadPairing = async (rotate = false) => {
+    try {
+      const result = rotate ? await window.desktopApi?.rotatePluginPairingToken() : await window.desktopApi?.getPluginPairing();
+      if (!result?.ok) throw new Error('当前环境不支持插件配对');
+      setPluginPairing(result);
+      if (rotate) toast.success('密钥已更换，请重新配对插件');
+    } catch (reason) { toast.error('读取插件配对信息失败', { description: reason instanceof Error ? reason.message : '请重试' }); }
+  };
+  const copyPairingValue = async (value: string) => {
+    try {
+      if (window.desktopApi?.writeClipboardItem) {
+        const result = await window.desktopApi.writeClipboardItem({ kind: 'text', text: value });
+        if (!result.ok) throw new Error('copy_failed');
+      } else await navigator.clipboard.writeText(value);
+      toast.success('已复制');
+    } catch { toast.error('复制失败，请重试'); }
+  };
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [storageStatus, setStorageStatus] = useState<StorageStatusResult | null>(null);
   const [isRefreshingStorageStatus, setIsRefreshingStorageStatus] = useState(false);
@@ -191,6 +214,8 @@ export default function SettingsPage() {
   const [isRebuildingAnalyticsCache, setIsRebuildingAnalyticsCache] = useState(false);
   const browserFilePickerRef = useRef<HTMLInputElement | null>(null);
   const settingsUi = state.uiState.settings;
+  const settingsUiRef = useRef(settingsUi);
+  settingsUiRef.current = settingsUi;
   const updateSettingsUi = (partial: Partial<typeof settingsUi>) => {
     updateUiState({
       settings: partial as typeof settingsUi,
@@ -237,7 +262,6 @@ export default function SettingsPage() {
 
   useEffect(() => {
     if (!window.desktopApi?.isElectron) {
-      setAppVersion('1.0.5');
       return;
     }
 
@@ -246,22 +270,22 @@ export default function SettingsPage() {
       try {
         const [currentPath, version, nextStorageStatus] = await Promise.all([
           window.desktopApi!.getDataFilePath(),
-          window.desktopApi!.getAppVersion?.() ?? Promise.resolve('1.0.5'),
+          window.desktopApi!.getAppVersion?.() ?? Promise.resolve(packageVersion),
           window.desktopApi!.getStorageStatus?.() ?? Promise.resolve(null),
         ]);
         if (disposed) {
           return;
         }
-        if (!dataFilePathInput) {
+        if (!settingsUiRef.current.dataFilePathInput) {
           updateUiState({
             settings: { dataFilePathInput: currentPath } as typeof settingsUi,
           });
         }
-        setAppVersion(version || '1.0.6');
+        setAppVersion(version || packageVersion);
         setStorageStatus(nextStorageStatus);
       } catch {
         if (!disposed) {
-      toast.error('读取数据目录失败');
+          toast.error('读取数据目录失败');
         }
       }
     };
@@ -270,7 +294,7 @@ export default function SettingsPage() {
     return () => {
       disposed = true;
     };
-  }, [dataFilePathInput, updateUiState]);
+  }, [updateUiState]);
 
   useEffect(() => {
     if (!window.desktopApi?.isElectron || !window.desktopApi.onUpdateProgress) {
@@ -577,8 +601,8 @@ export default function SettingsPage() {
     setDataFilePathInput(pickedPath);
   };
 
-  const commitDataFilePath = async (createIfMissing: boolean) => {
-    const targetPath = dataFilePathInput.trim();
+  const commitDataFilePath = async (createIfMissing: boolean, confirmedPath?: string) => {
+    const targetPath = (confirmedPath ?? dataFilePathInput).trim();
     if (!targetPath) {
       toast.error('请输入数据目录路径');
       return;
@@ -593,6 +617,8 @@ export default function SettingsPage() {
 
     setIsChangingDataPath(true);
     try {
+      await flushCollectionWrites();
+      await flushUserEdits();
       const result = await window.desktopApi.setDataFilePath({
         targetPath,
         createIfMissing,
@@ -601,7 +627,7 @@ export default function SettingsPage() {
       if (result.ok && result.path) {
         setDataFilePathInput(result.path);
         setPendingCreatePath('');
-        void refreshStorageStatus();
+        void refreshStorageStatus().catch(() => undefined);
         toast.success(result.created ? '已创建并加载新数据目录' : '已加载数据目录');
         return;
       }
@@ -617,6 +643,8 @@ export default function SettingsPage() {
         toast.error('该路径不可写，请更换路径');
       } else if (result.error === 'create_failed') {
         toast.error('创建数据目录失败');
+      } else if (result.error === 'DATA_DIRECTORY_LOCKED') {
+        toast.error('该数据目录已由另一个实例使用，请先关闭对应窗口');
       } else {
         toast.error('修改数据目录失败');
       }
@@ -660,6 +688,13 @@ export default function SettingsPage() {
     value: string,
   ) => {
     const trimmedValue = value.trim();
+    const current = state.preferences.processWhitelist.find(rule => rule.id === ruleId);
+    if (!current) return false;
+    const candidate = { ...current, [key]: trimmedValue || undefined };
+    if ((key === 'name' && !trimmedValue) || (!candidate.namePattern && !candidate.typePattern && !candidate.processPattern)) {
+      toast.error('规则名称和最后一个匹配字段不能为空；删除规则请使用删除按钮');
+      return false;
+    }
     const now = new Date().toISOString();
     const nextRules = state.preferences.processWhitelist
       .map(rule => {
@@ -684,6 +719,7 @@ export default function SettingsPage() {
       .filter((rule): rule is ProcessWhitelistRule => Boolean(rule));
 
     updatePreferences({ processWhitelist: nextRules });
+    return true;
   };
 
   const deleteProcessWhitelistRule = (ruleId: string) => {
@@ -719,7 +755,7 @@ export default function SettingsPage() {
   };
 
   const openOfficialPluginDownload = async (assetName: string) => {
-    const versionTag = `v${appVersion || '1.0.6'}`;
+    const versionTag = `v${appVersion || packageVersion}`;
     const targetUrl = `https://github.com/kewuuuu/KewuToolbox/releases/download/${versionTag}/${assetName}`;
     if (window.desktopApi?.isElectron && window.desktopApi.openExternalUrl) {
       const result = await window.desktopApi.openExternalUrl({ url: targetUrl });
@@ -811,7 +847,9 @@ export default function SettingsPage() {
       });
       if (!result.ok) {
         const messages: Record<string, string> = {
-          not_packaged: '开发模式不能执行自动覆盖更新，请使用打包后的便携版。',
+          not_packaged: '开发模式不能安装更新，请使用打包版本。',
+          write_failed: '数据保存失败，已取消更新。请检查磁盘空间和数据目录权限。',
+          unsupported_distribution: '无法识别当前发行方式，请从发布页手动安装更新。',
           missing_target_path: '无法识别当前程序路径。',
           invalid_update_url: '更新下载地址不合法。',
           download_update_failed: '下载新版程序失败。',
@@ -830,7 +868,8 @@ export default function SettingsPage() {
         setIsStartingUpdate(false);
         return;
       }
-      toast.success('新版已下载并校验完成，正在关闭主程序并替换。');
+      toast.success(updateCheckResult.distribution === 'installed'
+        ? '安装包已校验，正在打开安装向导。' : '新版已校验，正在退出并更新。');
     } catch (error) {
       setUpdateProgress(previous => ({
         ...(previous || {}),
@@ -874,6 +913,13 @@ export default function SettingsPage() {
   ) => {
     const now = new Date().toISOString();
     const trimmedValue = value.trim();
+    const current = state.preferences.processBlacklist.find(rule => rule.id === ruleId);
+    if (!current) return false;
+    const candidate = { ...current, [key]: trimmedValue || undefined };
+    if (!candidate.namePattern && !candidate.typePattern && !candidate.processPattern) {
+      toast.error('至少保留一个匹配字段；删除规则请使用删除按钮');
+      return false;
+    }
     const nextRules = state.preferences.processBlacklist
       .map(rule => {
         if (rule.id !== ruleId) {
@@ -892,6 +938,7 @@ export default function SettingsPage() {
       .filter((rule): rule is ProcessBlacklistRule => Boolean(rule));
 
     updatePreferences({ processBlacklist: nextRules });
+    return true;
   };
 
   const deleteProcessBlacklistRule = (ruleId: string) => {
@@ -1305,34 +1352,34 @@ export default function SettingsPage() {
                       key={rule.id}
                       className="grid grid-cols-1 md:grid-cols-[220px_1fr_160px_1fr_auto] gap-2 items-center"
                     >
-                      <Input
+                      <CommitInput
                         value={rule.name}
                         className="h-8"
                         placeholder="规则名称"
-                        onChange={event => updateProcessWhitelistRule(rule.id, 'name', event.target.value)}
+                        onCommit={value => updateProcessWhitelistRule(rule.id, 'name', value)}
                       />
-                      <Input
+                      <CommitInput
                         value={rule.namePattern ?? ''}
                         className="h-8"
                         placeholder="名称模式"
-                        onChange={event =>
-                          updateProcessWhitelistRule(rule.id, 'namePattern', event.target.value)
+                        onCommit={value =>
+                          updateProcessWhitelistRule(rule.id, 'namePattern', value)
                         }
                       />
-                      <Input
+                      <CommitInput
                         value={rule.typePattern ?? ''}
                         className="h-8"
                         placeholder="类型模式"
-                        onChange={event =>
-                          updateProcessWhitelistRule(rule.id, 'typePattern', event.target.value)
+                        onCommit={value =>
+                          updateProcessWhitelistRule(rule.id, 'typePattern', value)
                         }
                       />
-                      <Input
+                      <CommitInput
                         value={rule.processPattern ?? ''}
                         className="h-8"
                         placeholder="进程模式"
-                        onChange={event =>
-                          updateProcessWhitelistRule(rule.id, 'processPattern', event.target.value)
+                        onCommit={value =>
+                          updateProcessWhitelistRule(rule.id, 'processPattern', value)
                         }
                       />
                       <Button
@@ -1393,28 +1440,28 @@ export default function SettingsPage() {
                       key={rule.id}
                       className="grid grid-cols-1 md:grid-cols-[1fr_160px_1fr_auto] gap-2 items-center"
                     >
-                      <Input
+                      <CommitInput
                         value={rule.namePattern ?? ''}
                         className="h-8"
                         placeholder="名称模式"
-                        onChange={event =>
-                          updateProcessBlacklistRule(rule.id, 'namePattern', event.target.value)
+                        onCommit={value =>
+                          updateProcessBlacklistRule(rule.id, 'namePattern', value)
                         }
                       />
-                      <Input
+                      <CommitInput
                         value={rule.typePattern ?? ''}
                         className="h-8"
                         placeholder="类型模式"
-                        onChange={event =>
-                          updateProcessBlacklistRule(rule.id, 'typePattern', event.target.value)
+                        onCommit={value =>
+                          updateProcessBlacklistRule(rule.id, 'typePattern', value)
                         }
                       />
-                      <Input
+                      <CommitInput
                         value={rule.processPattern ?? ''}
                         className="h-8"
                         placeholder="进程模式"
-                        onChange={event =>
-                          updateProcessBlacklistRule(rule.id, 'processPattern', event.target.value)
+                        onCommit={value =>
+                          updateProcessBlacklistRule(rule.id, 'processPattern', value)
                         }
                       />
                       <Button
@@ -1457,7 +1504,7 @@ export default function SettingsPage() {
                       onClick={() => {
                         if (pendingCreatePath) {
                           setDataFilePathInput(pendingCreatePath);
-                          void commitDataFilePath(true);
+                          void commitDataFilePath(true, pendingCreatePath);
                         }
                       }}
                     >
@@ -1893,6 +1940,25 @@ export default function SettingsPage() {
             </Card>
           </TabsContent>
           <TabsContent value="plugins" className="space-y-4">
+            <Card className="p-4 bg-card border-border space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-foreground">插件配对</h3>
+                  <p className="mt-1 text-xs text-muted-foreground">将连接地址和密钥填写到浏览器扩展或 VS Code 的配对设置中。更换密钥后，已连接插件需要重新配对。</p>
+                </div>
+                <Button size="sm" variant="outline" onClick={() => void loadPairing()}>读取配对信息</Button>
+              </div>
+              {pluginPairing && <div className="space-y-2">
+                <label className="block text-xs text-muted-foreground">连接地址</label>
+                <div className="flex gap-2"><Input readOnly value={pluginPairing.endpoint} aria-label="插件连接地址" />
+                  <Button size="sm" variant="outline" onClick={() => void copyPairingValue(pluginPairing.endpoint)}>复制地址</Button></div>
+                <label className="block text-xs text-muted-foreground">配对密钥</label>
+                <div className="flex flex-wrap gap-2"><Input className="min-w-40 flex-1" readOnly type={pairingVisible ? 'text' : 'password'} value={pluginPairing.token} aria-label="插件配对密钥" />
+                  <Button size="sm" variant="outline" onClick={() => setPairingVisible(value => !value)}>{pairingVisible ? '隐藏' : '显示'}</Button>
+                  <Button size="sm" variant="outline" onClick={() => void copyPairingValue(pluginPairing.token)}>复制密钥</Button>
+                  <Button size="sm" variant="outline" onClick={() => void loadPairing(true)}>更换密钥</Button></div>
+              </div>}
+            </Card>
             <Card className="p-4 bg-card border-border space-y-4">
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold text-foreground">官方插件下载</h3>
@@ -2010,7 +2076,7 @@ export default function SettingsPage() {
                     </p>
                   </div>
                   <div>
-                    <p className="text-muted-foreground">便携版更新文件</p>
+                    <p className="text-muted-foreground">{updateCheckResult?.distribution === 'installed' ? '安装版更新文件' : '便携版更新文件'}</p>
                     <p className="text-foreground break-all">
                       {updateCheckResult?.assetName || '-'}
                       {updateCheckResult?.assetSize ? `（${formatBytes(updateCheckResult.assetSize)}）` : ''}
@@ -2060,9 +2126,11 @@ export default function SettingsPage() {
 
               <div className="rounded-lg border border-border/70 p-3 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1 min-w-[260px] flex-1">
-                  <p className="text-sm font-medium text-foreground">便携版自动更新</p>
+                  <p className="text-sm font-medium text-foreground">{updateCheckResult?.distribution === 'installed' ? '安装版更新' : '便携版自动更新'}</p>
                   <p className="text-xs text-muted-foreground">
-                    点击后主程序会先下载新版 exe 并显示进度，校验通过后再启动更新程序关闭主程序、覆盖 exe 并重启。
+                    {updateCheckResult?.distribution === 'installed'
+                      ? '下载并校验对应安装包，保存当前数据后打开安装向导。'
+                      : '下载并校验新版程序，保存数据并退出后替换。无法正常退出时会中止更新。'}
                   </p>
                   {updateProgress && (
                     <div className="mt-3 rounded-lg border border-border/70 bg-secondary/20 p-3 space-y-2">

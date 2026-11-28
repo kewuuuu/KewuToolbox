@@ -41,16 +41,21 @@
         font-size: 11px;
         color: #7dd3fc;
       }
+      label { display: block; font-size: 12px; margin: 10px 0 4px; }
+      input { box-sizing: border-box; width: 100%; background: #1e293b; color: #e2e8f0; border: 1px solid #475569; border-radius: 5px; padding: 7px; }
     </style>
   </head>
   <body>
     <h1>KewuToolbox 浏览器桥接</h1>
-    <p>仅同步域名，不上传页面正文。</p>
+    <p>同步标签页标识和域名，不读取页面正文。</p>
     <div class="status" id="status">检测中...</div>
+    <label for="endpoint">桌面端设置中显示的接口地址</label>
+    <input id="endpoint" type="url" autocomplete="off" value="http://127.0.0.1:17321/plugin-bridge" />
+    <label for="token">配对密钥</label>
+    <input id="token" type="password" autocomplete="off" placeholder="从设置 > 插件复制" />
+    <button id="savePairingBtn" style="margin: 10px 0;">保存配对</button>
     <button id="syncBtn">立即同步一次</button>
-    <p style="margin-top: 8px;">
-      桌面端接口：<code>http://127.0.0.1:17321</code>
-    </p>
+    <p style="margin-top: 8px;">不同数据目录可使用不同地址；重置密钥后需重新配对。</p>
     <script src="popup.js"></script>
   </body>
 </html>

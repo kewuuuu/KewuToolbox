@@ -1,8 +1,10 @@
 import { RepeatMode, TaskType, TodoScheduledAction, TodoTask } from '@/types';
+import { differenceInCalendarDays } from 'date-fns';
+import { getDueReminderOccurrence, getNextReminderOccurrence } from '../../shared/todo-schedule.mjs';
+export { getDueReminderOccurrence, getNextReminderOccurrence } from '../../shared/todo-schedule.mjs';
 
 const TASK_TYPES: TaskType[] = ['一次性', '重复'];
 const REPEAT_MODES: RepeatMode[] = ['每日', '每周', '每月', '自定义'];
-const REMINDER_TRIGGER_GRACE_MS = 10000;
 
 interface PatternPhase {
   activeDays: number;
@@ -31,7 +33,7 @@ export function normalizeTodoTask(input: TodoTask): TodoTask {
   const reminderMinute = reminderEnabled ? clampRequiredInt(input.reminderMinute, 0, 59, 0) : undefined;
   const reminderSecond = reminderEnabled ? clampRequiredInt(input.reminderSecond, 0, 59, 0) : undefined;
 
-  return {
+  const normalized: TodoTask = {
     ...input,
     title: (input.title ?? '').trim(),
     taskType,
@@ -54,11 +56,34 @@ export function normalizeTodoTask(input: TodoTask): TodoTask {
     updatedAt: input.updatedAt || nowIso,
     completedAt: input.completedAt,
   };
+  // Persist the first occurrence of one-off schedules, so blank date fields do
+  // not become a fresh daily reminder after a restart or time-zone change.
+  if (taskType === '一次性' && reminderEnabled && !normalized.lastReminderStamp) {
+    const occurrence = getNextReminderOccurrence(normalized, Date.parse(normalized.createdAt) - 1);
+    if (occurrence) {
+      const date = new Date(occurrence.scheduledAtMs);
+      normalized.reminderYear = date.getFullYear();
+      normalized.reminderMonth = date.getMonth() + 1;
+      normalized.reminderDay = date.getDate();
+    }
+  }
+  return normalized;
 }
 
 export function validateTodoTask(task: TodoTask): string | null {
   if (!task.title.trim()) {
     return '标题不能为空';
+  }
+
+  if (task.reminderEnabled) {
+    const ranges: [number | undefined, number, number][] = [
+      [task.reminderYear, 1, 9999], [task.reminderMonth, 1, 12], [task.reminderDay, 1, 31],
+      [task.reminderHour, 0, 23], [task.reminderMinute, 0, 59], [task.reminderSecond, 0, 59],
+    ];
+    if (ranges.some(([value, min, max]) => value !== undefined &&
+      (!Number.isInteger(value) || value < min || value > max))) {
+      return '提醒日期或时间超出有效范围';
+    }
   }
 
   if (task.taskType !== '重复') {
@@ -92,36 +117,7 @@ export function validateTodoTask(task: TodoTask): string | null {
 }
 
 export function shouldTriggerReminder(task: TodoTask, now: Date): boolean {
-  if (task.isArchived || !task.reminderEnabled) {
-    return false;
-  }
-
-  if (!isTodoScheduledForDate(task, now)) {
-    return false;
-  }
-
-  if (task.reminderYear && task.reminderYear !== now.getFullYear()) {
-    return false;
-  }
-
-  if (task.reminderMonth && task.reminderMonth !== now.getMonth() + 1) {
-    return false;
-  }
-
-  if (task.reminderDay && task.reminderDay !== now.getDate()) {
-    return false;
-  }
-
-  const scheduledAt = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-    task.reminderHour ?? 0,
-    task.reminderMinute ?? 0,
-    task.reminderSecond ?? 0,
-  );
-  const delayMs = now.getTime() - scheduledAt.getTime();
-  return delayMs >= 0 && delayMs < REMINDER_TRIGGER_GRACE_MS;
+  return getDueReminderOccurrence(task, now.getTime()) !== null;
 }
 
 export function buildReminderStamp(task: TodoTask, now: Date): string {
@@ -159,12 +155,8 @@ export function isTodoScheduledForDate(task: TodoTask, date: Date): boolean {
     return false;
   }
 
-  const startDate = new Date(task.createdAt);
-  startDate.setHours(0, 0, 0, 0);
-  const current = new Date(date);
-  current.setHours(0, 0, 0, 0);
-  const offsetDays = Math.floor((current.getTime() - startDate.getTime()) / 86400000);
-  if (offsetDays < 0) {
+  const offsetDays = differenceInCalendarDays(date, new Date(task.createdAt));
+  if (!Number.isFinite(offsetDays) || offsetDays < 0) {
     return false;
   }
 
@@ -259,7 +251,7 @@ function parseCustomPattern(pattern: string | undefined): ParsedCustomPattern | 
   }
 
   const values = raw.map(part => Number(part));
-  if (values.some(value => !Number.isInteger(value))) {
+  if (values.some(value => !Number.isSafeInteger(value))) {
     return null;
   }
 
@@ -278,6 +270,7 @@ function parseCustomPattern(pattern: string | undefined): ParsedCustomPattern | 
     const active = workValues[i] ?? 0;
     const skip = workValues[i + 1] ?? 0;
     const total = active + skip;
+    if (!Number.isSafeInteger(total)) return null;
     if (total > 0) {
       phases.push({
         activeDays: active,
@@ -290,6 +283,7 @@ function parseCustomPattern(pattern: string | undefined): ParsedCustomPattern | 
   if (phases.length === 0) {
     return null;
   }
+  if (!Number.isSafeInteger(phases.reduce((sum, phase) => sum + phase.totalDays, 0))) return null;
 
   return { phases, isInfinite };
 }

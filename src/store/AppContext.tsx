@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AppState,
   AppPreferences,
@@ -30,10 +30,13 @@ import {
 } from '@/types';
 import { createInitialState } from '@/data/initialState';
 import { createDefaultSoundFiles } from '@/data/defaultSoundFiles';
-import { buildReminderStamp, normalizeTodoTask, shouldTriggerReminder, validateTodoTask } from '@/lib/todo';
+import { buildReminderStamp, getDueReminderOccurrence, normalizeTodoTask, validateTodoTask } from '@/lib/todo';
 import { matchesAnyWindowGroup } from '@/lib/windowGroupMatcher';
 import { playSoundById, resolveSoundPlaybackForEvent } from '@/lib/sound';
 import { toast } from 'sonner';
+import { useCountdownTimer } from '@/hooks/useCountdownTimer';
+import { useScheduledWork } from '@/hooks/useScheduledWork';
+import { discardCollectionWrites, flushCollectionWrites, getPendingCollectionWrites, hasPendingCollectionWrites, mutateCollection } from '@/lib/collectionRepository';
 
 const STORAGE_KEY = 'kewu-toolbox-state';
 
@@ -54,17 +57,18 @@ interface AppContextType {
   updatePreferences: (p: Partial<AppPreferences>) => void;
   mergeRecordsByWhitelist: () => Promise<number>;
   clearAllData: () => Promise<void>;
+  flushUserEdits: () => Promise<void>;
   clearDiagnosticLogs: () => Promise<void>;
   addSoundFile: (name: string, filePath: string, defaultVolumeMultiplier?: number) => SoundFileItem | null;
   updateSoundFile: (file: SoundFileItem) => void;
   deleteSoundFile: (id: string) => void;
-  addTodo: (t: TodoTask) => void;
-  updateTodo: (t: TodoTask) => void;
-  completeTodo: (id: string) => void;
-  deleteTodo: (id: string) => void;
-  updateArchiveInsight: (recordId: string, taskId: string, insight: string) => void;
-  deleteArchiveGroup: (taskId: string) => void;
-  deleteMonitoringRecords: (classificationKeys: string[]) => void;
+  addTodo: (t: TodoTask) => Promise<void>;
+  updateTodo: (t: TodoTask) => Promise<void>;
+  completeTodo: (id: string) => Promise<void>;
+  deleteTodo: (id: string) => Promise<void>;
+  updateArchiveInsight: (recordId: string, taskId: string, insight: string) => Promise<void>;
+  deleteArchiveGroup: (taskId: string) => Promise<void>;
+  deleteMonitoringRecords: (classificationKeys: string[]) => Promise<void>;
   addProcessTag: (name: string) => ProcessTag | null;
   updateProcessTag: (tagId: string, name: string) => void;
   deleteProcessTag: (tagId: string) => void;
@@ -73,10 +77,18 @@ interface AppContextType {
   setCurrentWindow: (w: WindowClassificationProfile) => void;
 }
 
-const AppContext = createContext<AppContextType | null>(null);
+interface AppStore {
+  value: AppContextType;
+  listeners: Set<() => void>;
+  subscribe: (listener: () => void) => () => void;
+}
+const AppContext = createContext<AppStore | null>(null);
 
 function isElectronRuntime() {
   return Boolean(window.desktopApi?.isElectron);
+}
+function usesCollectionRepository() {
+  return isElectronRuntime() && Boolean(window.desktopApi?.mutateCollection);
 }
 
 const FALLBACK_FOCUS_MINUTES = 25;
@@ -459,6 +471,35 @@ function normalizeRuntimeState(
         : fallback.stopwatch.laps,
     },
   };
+}
+
+function reconcileQueueRuntime(state: AppState, queue: FocusQueueItem[]): AppRuntimeState {
+  const runtime = state.runtimeState.pomodoro;
+  const currentId = state.queue[runtime.currentQueueIdx]?.id;
+  const nextIndex = currentId ? queue.findIndex(item => item.id === currentId) : -1;
+  if (nextIndex >= 0) {
+    return normalizeRuntimeState({
+      ...state.runtimeState,
+      pomodoro: { ...runtime, currentQueueIdx: nextIndex },
+    }, state.runtimeState, queue);
+  }
+  const index = Math.max(0, Math.min(runtime.currentQueueIdx, queue.length - 1));
+  return normalizeRuntimeState({
+    ...state.runtimeState,
+    pomodoro: {
+      ...runtime,
+      currentQueueIdx: index,
+      currentCycle: 1,
+      isRunning: false,
+      hasStartedCurrentStage: false,
+      secondsLeft: getFocusSecondsForQueueIndex(queue, index),
+      timerEndsAtMs: undefined,
+      offTargetSeconds: 0,
+      offTargetAccumulatedMs: 0,
+      distractionAlerted: false,
+      distractionLastTickAtMs: undefined,
+    },
+  }, state.runtimeState, queue);
 }
 
 function normalizePomodoroSettings(input: Partial<PomodoroSettings> | undefined, fallback: PomodoroSettings): PomodoroSettings {
@@ -973,7 +1014,7 @@ function normalizeState(raw: unknown): AppState {
 
 function extractUserState(state: AppState): AppUserState {
   return {
-    profiles: state.profiles,
+    profiles: state.profiles.map(({ classificationKey, category }) => ({ classificationKey, category })),
     processTags: state.processTags,
     processTagAssignments: state.processTagAssignments,
     soundFiles: state.soundFiles,
@@ -981,10 +1022,6 @@ function extractUserState(state: AppState): AppUserState {
     subjects: state.subjects,
     queue: state.queue,
     pomodoroSettings: state.pomodoroSettings,
-    stopwatchRecords: state.stopwatchRecords,
-    countdownTasks: state.countdownTasks,
-    todos: state.todos,
-    archives: state.archives,
     displayMode: state.displayMode,
     uiState: state.uiState,
   };
@@ -1061,8 +1098,15 @@ function loadBrowserState(): AppState {
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState>(() => (isElectronRuntime() ? createInitialState() : loadBrowserState()));
+  const [hydrated, setHydrated] = useState(() => !isElectronRuntime());
+  const [loadError, setLoadError] = useState(false);
+  const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
   const stateRef = useRef(state);
   const lastSavedUserStateRef = useRef<string>('');
+  const saveErrorShownRef = useRef(false);
+  const replacementGenerationRef = useRef(0);
+  const shutdownAttemptsRef = useRef(new Map<string, number>());
+  const shutdownPendingRef = useRef(new Set<string>());
   const soundStateRef = useRef({
     settings: state.pomodoroSettings,
     soundFiles: state.soundFiles,
@@ -1097,20 +1141,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     let unbind: (() => void) | null = null;
 
     const bootstrap = async () => {
-      const remote = await window.desktopApi!.getState();
-      if (disposed) {
-        return;
-      }
-      const normalized = normalizeState(remote);
-      setState(normalized);
-      lastSavedUserStateRef.current = JSON.stringify(extractUserState(normalized));
+      try {
+        const remote = await window.desktopApi!.getState();
+        if (disposed) return;
+        const normalized = normalizeState(remote);
+        lastSavedUserStateRef.current = JSON.stringify(extractUserState(normalized));
+        setState(normalized);
+        setLoadError(false);
+        setHydrated(true);
 
-      unbind = window.desktopApi!.onState(nextState => {
-        if (disposed) {
-          return;
-        }
-        setState(prev => mergeLiveState(prev, normalizeState(nextState)));
-      });
+        unbind = window.desktopApi!.onState((nextState, meta) => {
+          if (disposed) return;
+          const next = normalizeState(nextState);
+          if (meta?.replace) {
+            replacementGenerationRef.current += 1;
+            lastSavedUserStateRef.current = JSON.stringify(extractUserState(next));
+            setState(next);
+          } else {
+            setState(prev => mergeLiveState(prev, next));
+          }
+        });
+      } catch {
+        if (!disposed) setLoadError(true);
+      }
     };
 
     void bootstrap();
@@ -1120,46 +1173,119 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         unbind();
       }
     };
+  }, [bootstrapAttempt]);
+
+  // Runtime ticks must not restart the debounce for user edits.
+  const userState = useMemo<AppUserState>(() => ({
+    profiles: state.profiles.map(({ classificationKey, category }) => ({ classificationKey, category })),
+    processTags: state.processTags, processTagAssignments: state.processTagAssignments,
+    soundFiles: state.soundFiles, preferences: state.preferences, subjects: state.subjects, queue: state.queue,
+    pomodoroSettings: state.pomodoroSettings,
+    displayMode: state.displayMode, uiState: state.uiState,
+  }), [
+    state.profiles, state.processTags, state.processTagAssignments, state.soundFiles,
+    state.preferences, state.subjects, state.queue, state.pomodoroSettings,
+    state.displayMode, state.uiState,
+  ]);
+  const userSnapshot = useMemo(() => JSON.stringify(userState), [userState]);
+  useEffect(() => {
+    if (!hydrated || !isElectronRuntime()) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const save = async () => {
+      if (disposed) return;
+      if (userSnapshot === lastSavedUserStateRef.current) return;
+      try {
+        const result = await window.desktopApi!.saveUserState(JSON.parse(userSnapshot), { expectedDataDirectoryPath: state.dataDirectoryPath });
+        if (!result?.ok) throw new Error('save_failed');
+        if (!disposed) {
+          lastSavedUserStateRef.current = userSnapshot;
+          saveErrorShownRef.current = false;
+        }
+      } catch {
+        if (!disposed) {
+          if (!saveErrorShownRef.current) toast.error('保存失败，正在重试');
+          saveErrorShownRef.current = true;
+          timer = setTimeout(save, 2000);
+        }
+      }
+    };
+    timer = setTimeout(save, 300);
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [hydrated, userSnapshot, state.dataDirectoryPath]);
+
+  useEffect(() => {
+    if (!hydrated || !isElectronRuntime()) return;
+    const flush = (event: BeforeUnloadEvent) => {
+      if (hasPendingCollectionWrites()) {
+        try {
+          const result = window.desktopApi!.flushCollectionMutations(getPendingCollectionWrites());
+          if (!result?.ok) throw new Error('collection_save_failed');
+          discardCollectionWrites();
+        } catch {
+          event.preventDefault();
+          event.returnValue = '';
+          toast.error('保存失败，请重试后退出');
+          return;
+        }
+      }
+      const userState = extractUserState(stateRef.current);
+      const snapshot = JSON.stringify(userState);
+      if (snapshot === lastSavedUserStateRef.current) return;
+      try {
+        const result = window.desktopApi!.flushUserState(userState, { expectedDataDirectoryPath: stateRef.current.dataDirectoryPath });
+        if (!result?.ok) throw new Error('save_failed');
+        lastSavedUserStateRef.current = snapshot;
+      } catch {
+        // Keep the window available so an unsuccessful final write can be retried.
+        event.preventDefault();
+        event.returnValue = '';
+        toast.error('保存失败，请重试后退出');
+      }
+    };
+    window.addEventListener('beforeunload', flush);
+    return () => window.removeEventListener('beforeunload', flush);
+  }, [hydrated]);
+
+  useEffect(() => {
+    if (isElectronRuntime()) return;
+    let savedSnapshot = '';
+    const save = () => {
+      try {
+        const snapshot = JSON.stringify(stateRef.current);
+        if (snapshot === savedSnapshot) return;
+        localStorage.setItem(STORAGE_KEY, snapshot);
+        savedSnapshot = snapshot;
+      } catch {
+        if (!saveErrorShownRef.current) toast.error('保存失败，请检查浏览器存储空间');
+        saveErrorShownRef.current = true;
+      }
+    };
+    const timer = window.setInterval(save, 1000);
+    window.addEventListener('pagehide', save);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('pagehide', save);
+    };
   }, []);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      if (isElectronRuntime()) {
-        const userState = extractUserState(state);
-        const snapshot = JSON.stringify(userState);
-        if (snapshot === lastSavedUserStateRef.current) {
-          return;
-        }
-        lastSavedUserStateRef.current = snapshot;
-        void window.desktopApi?.saveUserState(userState);
-        return;
-      }
-
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    }, 300);
-
-    return () => clearTimeout(timer);
-  }, [state]);
-
-  useEffect(() => {
+    if (window.desktopApi?.getScheduledWork) return;
     const timer = window.setInterval(() => {
       const now = new Date();
-      const dueTodos = stateRef.current.todos.filter(
-        todo =>
-          shouldTriggerReminder(todo, now) &&
-          todo.lastReminderStamp !== buildReminderStamp(todo, now),
-      );
+      const occurrences = new Map(stateRef.current.todos.map(todo => [todo.id, getDueReminderOccurrence(todo, now.getTime())]));
+      const dueTodos = stateRef.current.todos.filter(todo => occurrences.get(todo.id));
       if (dueTodos.length === 0) {
         return;
       }
 
       const dueStamps = new Map(
-        dueTodos.map(todo => [todo.id, buildReminderStamp(todo, now)]),
+        dueTodos.map(todo => [todo.id, occurrences.get(todo.id)!.stamp]),
       );
       setState(prev => ({
         ...prev,
         todos: prev.todos.map(todo =>
-          dueStamps.has(todo.id)
+          dueStamps.has(todo.id) && todo.scheduledAction !== 'shutdown'
             ? {
                 ...todo,
                 lastReminderStamp: dueStamps.get(todo.id),
@@ -1172,7 +1298,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const reminderTodos = dueTodos.filter(todo => todo.scheduledAction !== 'shutdown');
       const shutdownTodos = dueTodos.filter(todo => todo.scheduledAction === 'shutdown');
 
-      if ('Notification' in window) {
+      if (reminderTodos.length > 0 && 'Notification' in window) {
         if (Notification.permission === 'granted') {
           reminderTodos.forEach(todo => {
             new Notification('待办提醒', { body: todo.title });
@@ -1198,18 +1324,37 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       const shutdownTodo = shutdownTodos[0];
       if (shutdownTodo) {
+        const stamp = dueStamps.get(shutdownTodo.id) || buildReminderStamp(shutdownTodo, now);
+        const attemptKey = `${replacementGenerationRef.current}:${shutdownTodo.id}:${stamp}`;
+        if (shutdownPendingRef.current.has(attemptKey) ||
+          now.getTime() - (shutdownAttemptsRef.current.get(attemptKey) ?? Number.NEGATIVE_INFINITY) < 5000) return;
+        for (const [key, attemptedAt] of shutdownAttemptsRef.current) {
+          if (now.getTime() - attemptedAt > 60000) shutdownAttemptsRef.current.delete(key);
+        }
+        shutdownAttemptsRef.current.set(attemptKey, now.getTime());
         if (!window.desktopApi?.shutdownSystem) {
           toast.error('定时关机失败', { description: '当前环境不支持系统关机' });
           return;
         }
+        shutdownPendingRef.current.add(attemptKey);
+        const generation = replacementGenerationRef.current;
         void window.desktopApi.shutdownSystem({
           taskId: shutdownTodo.id,
           title: shutdownTodo.title,
-          stamp: dueStamps.get(shutdownTodo.id) || buildReminderStamp(shutdownTodo, now),
+          stamp,
         }).then(result => {
+          if (generation !== replacementGenerationRef.current) return;
           if (!result.ok) {
             toast.error('定时关机失败', { description: result.error || '无法执行系统关机' });
+            return;
           }
+          setState(prev => ({ ...prev, todos: prev.todos.map(todo =>
+            todo.id === shutdownTodo.id && buildReminderStamp(todo, now) === stamp
+              ? { ...todo, lastReminderStamp: stamp, updatedAt: new Date().toISOString() } : todo) }));
+        }).catch(() => {
+          if (generation === replacementGenerationRef.current) toast.error('定时关机失败，请检查系统权限');
+        }).finally(() => {
+          shutdownPendingRef.current.delete(attemptKey);
         });
       }
     }, 1000);
@@ -1220,10 +1365,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const timer = window.setInterval(() => {
       const nowMs = Date.now();
-      let completionMessage: { title: string; body: string } | null = null;
-      let distractionMessage: { title: string; body: string } | null = null;
-      let shouldPlayCompletionSound = false;
-      let shouldPlayDistractionSound = false;
 
       setState(prev => {
         const runtime = prev.runtimeState.pomodoro;
@@ -1292,7 +1433,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
         const remainingMs = adjustedTimerEndMs - nowMs;
         if (remainingMs <= 0) {
-          shouldPlayCompletionSound = true;
           const isInfiniteCycle = prev.pomodoroSettings.cycleCount <= 0;
           const reachedCycleLimit = !isInfiniteCycle && nextRuntime.currentCycle >= prev.pomodoroSettings.cycleCount;
 
@@ -1308,10 +1448,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 secondsLeft: getFocusSecondsForQueueIndex(queue, nextQueueIndex),
                 timerEndsAtMs: undefined,
               };
-              completionMessage = {
-                title: '专注到点',
-                body: `${currentItem.title} 已完成，已切换到下一个计划`,
-              };
             } else {
               nextRuntime = {
                 ...nextRuntime,
@@ -1322,10 +1458,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 secondsLeft: getFocusSecondsForQueueIndex(queue, 0),
                 timerEndsAtMs: undefined,
               };
-              completionMessage = {
-                title: '专注到点',
-                body: '队列计划已全部完成',
-              };
             }
           } else {
             nextRuntime = {
@@ -1335,10 +1467,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               currentCycle: nextRuntime.currentCycle + 1,
               secondsLeft: currentFocusSeconds,
               timerEndsAtMs: undefined,
-            };
-            completionMessage = {
-              title: '专注到点',
-              body: `${currentItem.title} 本轮已完成`,
             };
           }
 
@@ -1384,11 +1512,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ) * 60;
             if (prev.pomodoroSettings.notifyEnabled && offTargetSeconds >= thresholdSeconds && !distractionAlerted) {
               distractionAlerted = true;
-              shouldPlayDistractionSound = true;
-              distractionMessage = {
-                title: '偏离提醒',
-                body: `${currentItem.title} 已偏离目标窗口`,
-              };
             }
           }
         }
@@ -1421,6 +1544,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           },
         };
       });
+
+    }, 250);
+
+    return () => clearInterval(timer);
+  }, []);
+
+  // Notifications follow committed transitions; a state updater may run later or twice.
+  const previousPomodoroRef = useRef({ runtime: state.runtimeState.pomodoro, queue: state.queue, generation: replacementGenerationRef.current });
+  useEffect(() => {
+      const previous = previousPomodoroRef.current;
+      const runtime = state.runtimeState.pomodoro;
+      previousPomodoroRef.current = { runtime, queue: state.queue, generation: replacementGenerationRef.current };
+      if (previous.generation !== replacementGenerationRef.current) return;
+      const currentItem = previous.queue[previous.runtime.currentQueueIdx];
+      const completed = previous.runtime.isRunning && previous.runtime.hasStartedCurrentStage &&
+        !runtime.isRunning && !runtime.hasStartedCurrentStage &&
+        Number(previous.runtime.timerEndsAtMs) <= Date.now() && currentItem;
+      const completionMessage = completed ? {
+        title: '专注到点',
+        body: runtime.currentQueueIdx > previous.runtime.currentQueueIdx
+          ? `${currentItem.title} 已完成，已切换到下一个计划`
+          : runtime.currentCycle > previous.runtime.currentCycle
+            ? `${currentItem.title} 本轮已完成`
+            : '队列计划已全部完成',
+      } : null;
+      const distractionMessage = !previous.runtime.distractionAlerted && runtime.distractionAlerted && currentItem
+        ? { title: '偏离提醒', body: `${currentItem.title} 已偏离目标窗口` }
+        : null;
 
       const notify = async (message: { title: string; body: string }) => {
         if (window.desktopApi?.notify) {
@@ -1456,7 +1607,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (completionMessage) {
         toast.success(completionMessage.title, { description: completionMessage.body });
         void notify(completionMessage);
-        if (shouldPlayCompletionSound) {
+        {
           const { settings, soundFiles } = soundStateRef.current;
           const playback = resolveSoundPlaybackForEvent(settings, soundFiles, 'completion');
           void playSoundById(soundFiles, {
@@ -1470,7 +1621,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (distractionMessage) {
         toast.warning(distractionMessage.title, { description: distractionMessage.body });
         void notify(distractionMessage);
-        if (shouldPlayDistractionSound) {
+        {
           const { settings, soundFiles } = soundStateRef.current;
           const playback = resolveSoundPlaybackForEvent(settings, soundFiles, 'distraction');
           void playSoundById(soundFiles, {
@@ -1480,10 +1631,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           });
         }
       }
-    }, 250);
-
-    return () => clearInterval(timer);
-  }, []);
+  }, [state.runtimeState.pomodoro, state.queue]);
 
   const updateProfile = useCallback((id: string, category: Category) => {
     setState(s => ({
@@ -1517,19 +1665,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({
       ...s,
       queue: queue.map((item, index) => ({ ...item, orderIndex: index })),
-      runtimeState: normalizeRuntimeState(
-        {
-          ...s.runtimeState,
-          pomodoro: {
-            ...s.runtimeState.pomodoro,
-            secondsLeft: s.runtimeState.pomodoro.isRunning
-              ? s.runtimeState.pomodoro.secondsLeft
-              : getFocusSecondsForQueueIndex(queue, s.runtimeState.pomodoro.currentQueueIdx),
-          },
-        },
-        s.runtimeState,
-        queue,
-      ),
+      runtimeState: reconcileQueueRuntime(s, queue),
     }));
   }, []);
 
@@ -1537,11 +1673,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setState(s => ({
       ...s,
       queue: [...s.queue, { ...item, orderIndex: s.queue.length }],
-      runtimeState: normalizeRuntimeState(
-        s.runtimeState,
-        s.runtimeState,
-        [...s.queue, { ...item, orderIndex: s.queue.length }],
-      ),
+      runtimeState: reconcileQueueRuntime(s, [...s.queue, { ...item, orderIndex: s.queue.length }]),
     }));
   }, []);
 
@@ -1553,24 +1685,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return {
         ...s,
         queue: nextQueue,
-        runtimeState: normalizeRuntimeState(
-          {
-            ...s.runtimeState,
-            pomodoro: {
-              ...s.runtimeState.pomodoro,
-              isRunning: nextQueue.length === 0 ? false : s.runtimeState.pomodoro.isRunning,
-              timerEndsAtMs: nextQueue.length === 0 ? undefined : s.runtimeState.pomodoro.timerEndsAtMs,
-              secondsLeft:
-                nextQueue.length === 0
-                  ? FALLBACK_FOCUS_MINUTES * 60
-                  : s.runtimeState.pomodoro.isRunning
-                    ? s.runtimeState.pomodoro.secondsLeft
-                    : getFocusSecondsForQueueIndex(nextQueue, s.runtimeState.pomodoro.currentQueueIdx),
-            },
-          },
-          s.runtimeState,
-          nextQueue,
-        ),
+        runtimeState: reconcileQueueRuntime(s, nextQueue),
       };
     });
   }, []);
@@ -1595,6 +1710,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       countdownTasks: tasks,
     }));
   }, []);
+
+  useCountdownTimer({
+    tasks: window.desktopApi?.getScheduledWork ? [] : state.countdownTasks,
+    setTasks: setCountdownTasks,
+    completedBehavior: state.preferences.countdownCompletedTaskBehavior,
+    settings: state.pomodoroSettings,
+    soundFiles: state.soundFiles,
+  });
+  useScheduledWork({ enabled: hydrated, directory: state.dataDirectoryPath, settings: state.pomodoroSettings, soundFiles: state.soundFiles });
 
   const updateUiState = useCallback((partial: Partial<AppUiState>) => {
     setState(s => ({
@@ -1621,33 +1745,53 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }));
   }, []);
 
+  const flushUserEdits = useCallback(async () => {
+    if (!isElectronRuntime()) return;
+    const current = stateRef.current;
+    const userState = extractUserState(current);
+    const snapshot = JSON.stringify(userState);
+    if (snapshot === lastSavedUserStateRef.current) return;
+    const generation = replacementGenerationRef.current;
+    const result = await window.desktopApi!.saveUserState(userState, { expectedDataDirectoryPath: current.dataDirectoryPath });
+    if (!result?.ok) throw new Error('保存当前配置失败，请重试');
+    if (generation !== replacementGenerationRef.current) throw new Error('数据目录已切换，请重试');
+    lastSavedUserStateRef.current = snapshot;
+  }, []);
+
   const mergeRecordsByWhitelist = useCallback(async () => {
     if (!isElectronRuntime() || !window.desktopApi?.mergeRecordsByWhitelist) {
       return 0;
     }
-    const userState = extractUserState(state);
+    const userState = extractUserState(stateRef.current);
     const snapshot = JSON.stringify(userState);
-    await window.desktopApi.saveUserState(userState);
+    const saved = await window.desktopApi.saveUserState(userState, { expectedDataDirectoryPath: stateRef.current.dataDirectoryPath });
+    if (!saved?.ok) throw new Error('保存失败，已取消归并操作');
     lastSavedUserStateRef.current = snapshot;
     const result = await window.desktopApi.mergeRecordsByWhitelist();
     if (!result?.ok || !result.state) {
       return 0;
     }
     const normalized = normalizeState(result.state);
+    replacementGenerationRef.current += 1;
     setState(normalized);
     lastSavedUserStateRef.current = JSON.stringify(extractUserState(normalized));
     return Number.isFinite(Number(result.changedCount)) ? Math.max(0, Math.floor(Number(result.changedCount))) : 0;
-  }, [state]);
+  }, []);
 
   const clearAllData = useCallback(async () => {
     if (isElectronRuntime() && window.desktopApi?.clearAllData) {
+      await flushCollectionWrites();
       const cleared = normalizeState(await window.desktopApi.clearAllData());
+      discardCollectionWrites();
+      replacementGenerationRef.current += 1;
       setState(cleared);
       lastSavedUserStateRef.current = JSON.stringify(extractUserState(cleared));
       return;
     }
 
     const initial = createInitialState();
+    discardCollectionWrites();
+    replacementGenerationRef.current += 1;
     setState(initial);
     lastSavedUserStateRef.current = JSON.stringify(extractUserState(initial));
     localStorage.setItem(STORAGE_KEY, JSON.stringify(initial));
@@ -1739,22 +1883,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const addTodo = useCallback((todo: TodoTask) => {
+  const addTodo = useCallback(async (todo: TodoTask) => {
     const normalized = normalizeTodoTask(todo);
     const error = validateTodoTask(normalized);
     if (error) {
-      toast.error('创建待办失败', { description: error });
+      throw new Error(error);
+    }
+    if (usesCollectionRepository()) {
+      await mutateCollection({ collection: 'todos', operation: 'upsert', item: normalized, expectedDataDirectoryPath: stateRef.current.dataDirectoryPath });
       return;
     }
 
     setState(s => ({ ...s, todos: [...s.todos, normalized] }));
   }, []);
 
-  const updateTodo = useCallback((todo: TodoTask) => {
+  const updateTodo = useCallback(async (todo: TodoTask) => {
     const normalized = normalizeTodoTask(todo);
     const error = validateTodoTask(normalized);
     if (error) {
-      toast.error('更新待办失败', { description: error });
+      throw new Error(error);
+    }
+    if (usesCollectionRepository()) {
+      const changes = Object.fromEntries(Object.entries(normalized).filter(([key]) =>
+        !['id', 'createdAt', 'isArchived', 'completedAt', 'lastReminderStamp'].includes(key)));
+      await mutateCollection({ collection: 'todos', operation: 'patch', id: todo.id, changes, expectedDataDirectoryPath: stateRef.current.dataDirectoryPath });
       return;
     }
 
@@ -1764,17 +1916,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }));
   }, []);
 
-  const completeTodo = useCallback((id: string) => {
+  const completeTodo = useCallback(async (id: string) => {
+    if (usesCollectionRepository()) {
+      await mutateCollection({ collection: 'todos', operation: 'complete', id, expectedDataDirectoryPath: stateRef.current.dataDirectoryPath });
+      return;
+    }
     setState(s => {
       const task = s.todos.find(item => item.id === id);
-      if (!task) {
+      if (!task || task.isArchived) {
         return s;
       }
 
       const now = new Date().toISOString();
       const normalizedTask = normalizeTodoTask(task);
       const archive: TodoArchiveRecord = {
-        id: `archive-${Date.now()}`,
+        id: `archive-${crypto.randomUUID()}`,
         taskId: normalizedTask.id,
         title: normalizedTask.title,
         completedAt: now,
@@ -1796,11 +1952,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const deleteTodo = useCallback((id: string) => {
+  const deleteTodo = useCallback(async (id: string) => {
+    if (usesCollectionRepository()) {
+      await mutateCollection({ collection: 'todos', operation: 'delete', id, expectedDataDirectoryPath: stateRef.current.dataDirectoryPath });
+      return;
+    }
     setState(s => ({ ...s, todos: s.todos.filter(todo => todo.id !== id) }));
   }, []);
 
-  const updateArchiveInsight = useCallback((recordId: string, taskId: string, insight: string) => {
+  const updateArchiveInsight = useCallback(async (recordId: string, taskId: string, insight: string) => {
+    if (usesCollectionRepository()) {
+      await mutateCollection({ collection: 'archives', operation: 'updateArchiveInsight', id: recordId, text: insight, expectedDataDirectoryPath: stateRef.current.dataDirectoryPath });
+      return;
+    }
     setState(s => {
       const hasArchiveRecord = s.archives.some(record => record.id === recordId);
       const now = new Date().toISOString();
@@ -1831,7 +1995,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const deleteArchiveGroup = useCallback((taskId: string) => {
+  const deleteArchiveGroup = useCallback(async (taskId: string) => {
+    if (usesCollectionRepository()) {
+      await mutateCollection({ collection: 'archives', operation: 'deleteArchiveGroup', id: taskId, expectedDataDirectoryPath: stateRef.current.dataDirectoryPath });
+      return;
+    }
     setState(s => ({
       ...s,
       archives: s.archives.filter(record => record.taskId !== taskId),
@@ -1839,7 +2007,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }));
   }, []);
 
-  const deleteMonitoringRecords = useCallback((classificationKeys: string[]) => {
+  const deleteMonitoringRecords = useCallback(async (classificationKeys: string[]) => {
     const keySet = new Set(
       classificationKeys
         .map(key => key?.trim())
@@ -1850,7 +2018,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (isElectronRuntime() && window.desktopApi?.deleteMonitoringRecords) {
-      void window.desktopApi.deleteMonitoringRecords({ classificationKeys: [...keySet] });
+      const result = await window.desktopApi.deleteMonitoringRecords({ classificationKeys: [...keySet] });
+      if (!result?.ok) throw new Error('删除记录失败，请重试');
     }
 
     setState(s => {
@@ -1972,6 +2141,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       updatePreferences,
       mergeRecordsByWhitelist,
       clearAllData,
+      flushUserEdits,
       clearDiagnosticLogs,
       addSoundFile,
       updateSoundFile,
@@ -2007,6 +2177,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       updatePreferences,
       mergeRecordsByWhitelist,
       clearAllData,
+      flushUserEdits,
       clearDiagnosticLogs,
       addSoundFile,
       updateSoundFile,
@@ -2027,13 +2198,51 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     ],
   );
 
-  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
+  const storeRef = useRef<AppStore | null>(null);
+  if (!storeRef.current) {
+    const listeners = new Set<() => void>();
+    storeRef.current = { value, listeners, subscribe: listener => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    } };
+  }
+  useLayoutEffect(() => {
+    storeRef.current!.value = value;
+    storeRef.current!.listeners.forEach(listener => listener());
+  }, [value]);
+
+  if (!hydrated) {
+    return <div className="min-h-screen bg-background text-foreground flex flex-col items-center justify-center gap-3" role="status">
+      <p>{loadError ? '读取数据失败，请重试。' : '正在读取数据...'}</p>
+      {loadError && <button type="button" onClick={() => { setLoadError(false); setBootstrapAttempt(value => value + 1); }}>重试</button>}
+    </div>;
+  }
+  return <AppContext.Provider value={storeRef.current}>{children}</AppContext.Provider>;
 }
 
-export function useAppState() {
-  const context = useContext(AppContext);
-  if (!context) {
-    throw new Error('useAppState must be used inside AppProvider');
-  }
-  return context;
+export function useAppState(options?: { includeRuntime?: boolean }) {
+  return useAppSelector(value => value, options?.includeRuntime === false ? (previous, next) =>
+    Object.keys(next.state).every(key => key === 'runtimeState' || previous.state[key] === next.state[key]) &&
+    Object.keys(next).every(key => key === 'state' || previous[key] === next[key]) : Object.is);
+}
+
+export function useAppSelector<T>(selector: (value: AppContextType) => T, equals: (a: T, b: T) => boolean = Object.is): T {
+  const store = useContext(AppContext);
+  if (!store) throw new Error('useAppState must be used inside AppProvider');
+  const selectedRef = useRef<{ value: T }>();
+  const getSnapshot = useCallback(() => {
+    const next = selector(store.value);
+    if (!selectedRef.current || !equals(selectedRef.current.value, next)) selectedRef.current = { value: next };
+    return selectedRef.current.value;
+  }, [store, selector, equals]);
+  return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
+}
+
+// Collection screens subscribe to user edits and preferences independently of live tracking and timer ticks.
+const userScreenKeys: Array<keyof AppState> = ['todos', 'archives', 'stopwatchRecords', 'countdownTasks', 'uiState',
+  'preferences', 'soundFiles', 'subjects', 'queue', 'pomodoroSettings', 'processTags', 'processTagAssignments', 'displayMode', 'dataDirectoryPath'];
+export function useAppUserState() {
+  return useAppSelector(value => value, (previous, next) =>
+    userScreenKeys.every(key => previous.state[key] === next.state[key]) &&
+    Object.keys(next).every(key => key === 'state' || previous[key] === next[key]));
 }

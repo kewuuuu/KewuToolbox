@@ -1,4 +1,4 @@
-import { useAppState } from '@/store/AppContext';
+import { useAppSelector } from '@/store/AppContext';
 import { getCategoryColor } from '@/lib/categories';
 import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -9,7 +9,7 @@ interface TopBarProps {
 }
 
 export function TopBar({ pageTitle }: TopBarProps) {
-  const { state } = useAppState();
+  const focusedWindow = useAppSelector(value => value.state.currentFocusedWindow);
   const [time, setTime] = useState(new Date());
 
   useEffect(() => {
@@ -17,7 +17,6 @@ export function TopBar({ pageTitle }: TopBarProps) {
     return () => clearInterval(timer);
   }, []);
 
-  const focusedWindow = state.currentFocusedWindow;
   const categoryColor = focusedWindow ? getCategoryColor(focusedWindow.category) : '#6b7280';
   const isElectronRuntime = Boolean(window.desktopApi?.isElectron);
 

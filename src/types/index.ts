@@ -36,6 +36,7 @@ export interface WindowClassificationProfile {
 }
 
 export interface FocusSession {
+  continuityId?: string;
   id: string;
   startAt: string;
   endAt: string;
@@ -492,6 +493,8 @@ export interface PowerEventRecord {
   occurredAt: string;
   detail: string;
   markerColor: string;
+  endAt?: string;
+  durationSeconds?: number;
 }
 
 export interface AppState {
@@ -529,7 +532,6 @@ export interface AppState {
 
 export type AppUserState = Pick<
   AppState,
-  | 'profiles'
   | 'processTags'
   | 'processTagAssignments'
   | 'soundFiles'
@@ -537,10 +539,8 @@ export type AppUserState = Pick<
   | 'subjects'
   | 'queue'
   | 'pomodoroSettings'
-  | 'stopwatchRecords'
-  | 'countdownTasks'
-  | 'todos'
-  | 'archives'
   | 'displayMode'
   | 'uiState'
->;
+> & {
+  profiles: Array<Pick<WindowClassificationProfile, 'classificationKey' | 'category'>>;
+};

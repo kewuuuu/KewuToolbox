@@ -71,7 +71,7 @@ export default function MonitoringPage() {
     setProcessTagForProfile,
     updateUiState,
     updatePreferences,
-  } = useAppState();
+  } = useAppState({ includeRuntime: false });
 
   const monitoringUi = state.uiState.monitoring;
   const activeTab = monitoringUi.activeTab;
@@ -82,6 +82,8 @@ export default function MonitoringPage() {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [monitoringSnapshot, setMonitoringSnapshot] = useState<MonitoringSnapshot | null>(null);
   const [monitoringReloadKey, setMonitoringReloadKey] = useState(0);
+  const [monitoringError, setMonitoringError] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [historyPage, setHistoryPage] = useState(1);
   const [currentPage, setCurrentPage] = useState(1);
 
@@ -140,7 +142,12 @@ export default function MonitoringPage() {
     }
 
     let disposed = false;
+    let loading = false;
+    setMonitoringSnapshot(null);
+    setMonitoringError(false);
     const load = async () => {
+      if (loading || disposed) return;
+      loading = true;
       try {
         const result = await window.desktopApi!.getMonitoringSummary({
           scope: activeMonitoringScope,
@@ -148,7 +155,9 @@ export default function MonitoringPage() {
           pageSize: MONITORING_PAGE_SIZE,
           sort: activeMonitoringSort,
         });
-        if (!disposed && result?.ok) {
+        if (!result?.ok) throw new Error('query_failed');
+        if (!disposed) {
+          setMonitoringError(false);
           setMonitoringSnapshot({
             historyRows: result.historyRows || [],
             currentRows: result.currentRows || [],
@@ -159,8 +168,10 @@ export default function MonitoringPage() {
         }
       } catch {
         if (!disposed) {
-          setMonitoringSnapshot(null);
+          setMonitoringError(true);
         }
+      } finally {
+        loading = false;
       }
     };
 
@@ -177,34 +188,37 @@ export default function MonitoringPage() {
     electronMonitoringEnabled,
     monitoringMetadataSignature,
     monitoringReloadKey,
+    state.dataDirectoryPath,
   ]);
 
   const tagStatsMap = useMemo(
     () => new Map(
-      (monitoringSnapshot?.tagStats ?? buildMonitoringTagStats(state, {
+      (monitoringSnapshot?.tagStats ?? (electronMonitoringEnabled ? [] : buildMonitoringTagStats(state, {
         mergeGapSeconds: state.preferences.recordWindowThresholdSeconds,
-      })).map(item => [item.tagId, item]),
+      }))).map(item => [item.tagId, item]),
     ),
-    [monitoringSnapshot?.tagStats, state],
+    [electronMonitoringEnabled, monitoringSnapshot?.tagStats, state],
   );
 
   const historyRowsRaw = useMemo<ProcessRow[]>(() => {
     if (monitoringSnapshot) {
       return monitoringSnapshot.historyRows;
     }
+    if (electronMonitoringEnabled) return [];
     return buildMonitoringRows(state, 'history', {
       mergeGapSeconds: state.preferences.recordWindowThresholdSeconds,
     });
-  }, [monitoringSnapshot, state]);
+  }, [electronMonitoringEnabled, monitoringSnapshot, state]);
 
   const currentRowsRaw = useMemo<ProcessRow[]>(() => {
     if (monitoringSnapshot) {
       return monitoringSnapshot.currentRows;
     }
+    if (electronMonitoringEnabled) return [];
     return buildMonitoringRows(state, 'current', {
       mergeGapSeconds: state.preferences.recordWindowThresholdSeconds,
     });
-  }, [monitoringSnapshot, state]);
+  }, [electronMonitoringEnabled, monitoringSnapshot, state]);
 
   const compareString = useCallback(
     (a: string, b: string) => collator.compare(a || '', b || ''),
@@ -223,7 +237,7 @@ export default function MonitoringPage() {
 
   const compareRows = useCallback(
     (a: ProcessRow, b: ProcessRow, sort: SortState) => {
-      let result = 0;
+      let result: number;
       switch (sort.key) {
         case 'displayName':
           result = compareString(a.displayName, b.displayName);
@@ -282,6 +296,11 @@ export default function MonitoringPage() {
   const currentPageCount = Math.max(1, Math.ceil(currentTotal / MONITORING_PAGE_SIZE));
   const safeHistoryPage = Math.min(historyPage, historyPageCount);
   const safeCurrentPage = Math.min(currentPage, currentPageCount);
+  useEffect(() => {
+    if (!monitoringSnapshot) return;
+    setHistoryPage(page => Math.min(page, historyPageCount));
+    setCurrentPage(page => Math.min(page, currentPageCount));
+  }, [monitoringSnapshot, historyPageCount, currentPageCount]);
   const pagedHistoryRows = useMemo(
     () => monitoringSnapshot
       ? historyRows
@@ -318,7 +337,7 @@ export default function MonitoringPage() {
         stat: tagStatsMap.get(tagId),
       }))
       .sort((a, b) => {
-        let result = 0;
+        let result: number;
         if (historySort.key === 'totalVisible') {
           result = (a.stat?.totalVisibleSeconds || 0) - (b.stat?.totalVisibleSeconds || 0);
         } else if (historySort.key === 'focusTime') {
@@ -343,8 +362,8 @@ export default function MonitoringPage() {
   }, [compareString, historySort, pagedHistoryRows, tagMap, tagStatsMap]);
 
   const rowsForSelection = activeTab === 'current' ? pagedCurrentRows : pagedHistoryRows;
-  const allSelected = rowsForSelection.length > 0 && selectedKeys.size === rowsForSelection.length;
-  const partialSelected = selectedKeys.size > 0 && !allSelected;
+  const allSelected = rowsForSelection.length > 0 && rowsForSelection.every(row => selectedKeys.has(row.classificationKey));
+  const partialSelected = rowsForSelection.some(row => selectedKeys.has(row.classificationKey)) && !allSelected;
 
   const toggleRow = (classificationKey: string, checked: boolean) => {
     setSelectedKeys(prev => {
@@ -370,7 +389,8 @@ export default function MonitoringPage() {
     });
   };
 
-  const handleDeleteAction = () => {
+  const handleDeleteAction = async () => {
+    if (deleting) return;
     if (!selectionMode) {
       setSelectionMode(true);
       setSelectedKeys(new Set());
@@ -379,9 +399,17 @@ export default function MonitoringPage() {
 
     const keys = [...selectedKeys];
     if (keys.length > 0) {
-      deleteMonitoringRecords(keys);
-      setMonitoringReloadKey(value => value + 1);
-      toast.success(`已删除 ${keys.length} 条记录`);
+      setDeleting(true);
+      try {
+        await deleteMonitoringRecords(keys);
+        setMonitoringReloadKey(value => value + 1);
+        toast.success(`已删除 ${keys.length} 条记录`);
+      } catch {
+        toast.error('删除记录失败，请重试');
+        return;
+      } finally {
+        setDeleting(false);
+      }
     }
 
     setSelectionMode(false);
@@ -636,6 +664,8 @@ export default function MonitoringPage() {
   return (
     <DashboardLayout pageTitle="进程管理">
       <div className="max-w-6xl mx-auto">
+        {electronMonitoringEnabled && (monitoringError || !monitoringSnapshot) &&
+          <p role="status" className="mb-3 text-sm text-muted-foreground">{monitoringError ? '读取记录失败，正在重试。' : '正在加载记录...'}</p>}
         <Tabs
           value={activeTab}
           onValueChange={nextTab => {
@@ -665,7 +695,7 @@ export default function MonitoringPage() {
               <TabsTrigger value="debug">识别调试</TabsTrigger>
             </TabsList>
             {(activeTab === 'history' || activeTab === 'current') && (
-              <Button size="sm" variant={selectionMode ? 'destructive' : 'outline'} onClick={handleDeleteAction}>
+              <Button size="sm" disabled={deleting} variant={selectionMode ? 'destructive' : 'outline'} onClick={handleDeleteAction}>
                 {selectionMode ? '确认删除' : '删除记录'}
               </Button>
             )}

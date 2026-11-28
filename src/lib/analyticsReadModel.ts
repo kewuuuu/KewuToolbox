@@ -31,6 +31,8 @@ export interface CompiledFocusSegment {
   startMs: number;
   endMs: number;
   durationSeconds: number;
+  effectiveParts?: Array<{ startMs: number; endMs: number; durationSeconds: number }>;
+  continuityId?: string;
 }
 
 export interface CompiledPresenceSegment {
@@ -44,6 +46,7 @@ export interface CompiledPresenceSegment {
   endMs: number;
   durationSeconds: number;
   isOpen: boolean;
+  effectiveParts?: Array<{ startMs: number; endMs: number; durationSeconds: number }>;
 }
 
 export interface DistributionDatum {
@@ -146,6 +149,10 @@ function secondsBetween(startMs: number, endMs: number) {
   return Math.max(0, (endMs - startMs) / 1000);
 }
 
+function compareSegmentTime(a: { id: string; startMs: number; endMs: number }, b: { id: string; startMs: number; endMs: number }) {
+  return a.startMs - b.startMs || a.endMs - b.endMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
 function overlaps(startMs: number, endMs: number, range: TimeRange) {
   return startMs < range.endMs && endMs > range.startMs;
 }
@@ -220,7 +227,8 @@ export function getDayRange(dateKey: string): TimeRange {
 }
 
 export function formatDuration(seconds: number) {
-  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  const parsed = Number(seconds);
+  const total = Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0;
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
@@ -279,10 +287,11 @@ export function compileFocusSegments(
       startMs: clippedStartMs,
       endMs: clippedEndMs,
       durationSeconds,
+      continuityId: session.continuityId,
     });
   }
 
-  return output.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  return output.sort(compareSegmentTime);
 }
 
 export function compilePresenceSegments(
@@ -334,7 +343,7 @@ export function compilePresenceSegments(
     });
   }
 
-  return output.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  return output.sort(compareSegmentTime);
 }
 
 export function buildDistribution(
@@ -383,7 +392,10 @@ export function buildHourlyActivity(
   }
 
   for (const segment of segments) {
-    for (const bucket of buckets) {
+    const firstBucket = Math.max(0, Math.floor((segment.startMs - startHour.getTime()) / 3600000));
+    const endBucket = Math.min(buckets.length, Math.ceil((segment.endMs - startHour.getTime()) / 3600000));
+    for (let index = firstBucket; index < endBucket; index += 1) {
+      const bucket = buckets[index];
       const bucketStart = Number(bucket.timestamp);
       const bucketEnd = bucketStart + 3600000;
       if (!overlaps(segment.startMs, segment.endMs, { startMs: bucketStart, endMs: bucketEnd })) {
@@ -391,13 +403,8 @@ export function buildHourlyActivity(
       }
       const clippedStart = Math.max(segment.startMs, bucketStart);
       const clippedEnd = Math.min(segment.endMs, bucketEnd);
-      const bucketSeconds = prorateDurationSeconds(
-        segment.startMs,
-        segment.endMs,
-        segment.durationSeconds,
-        clippedStart,
-        clippedEnd,
-      );
+      const bucketSeconds = effectivePartsInRange(segment, clippedStart, clippedEnd)
+        .reduce((total, part) => total + part.durationSeconds, 0);
       const minutes = bucketSeconds / 60;
       bucket.totalMinutes = Number(bucket.totalMinutes) + minutes;
       bucket[segment.category] = Number(bucket[segment.category] || 0) + minutes;
@@ -413,33 +420,67 @@ export function buildHourlyActivity(
   });
 }
 
-export function mergeAdjacentFocusSegments(
+function mergeSortedFocusSegments(
   segments: CompiledFocusSegment[],
   maxGapSeconds = 0,
 ): CompiledFocusSegment[] {
   const maxGapMs = Math.max(0, Number(maxGapSeconds) || 0) * 1000;
   const merged: CompiledFocusSegment[] = [];
+  const latestByKey = new Map<string, CompiledFocusSegment>();
+  const coveredEndByKey = new Map<string, number>();
+  let first = { key: '', end: Number.NEGATIVE_INFINITY };
+  let second = { key: '', end: Number.NEGATIVE_INFINITY };
+  let currentStart = Number.NEGATIVE_INFINITY;
+  const sameStartEnds = new Map<string, number>();
+  const flushEnds = () => {
+    for (const [key, end] of sameStartEnds) {
+      if (first.key === key) first = { key, end: Math.max(first.end, end) };
+      else if (end > first.end) { second = first; first = { key, end }; }
+      else if (second.key === key || end > second.end) second = { key, end: Math.max(second.key === key ? second.end : Number.NEGATIVE_INFINITY, end) };
+    }
+    sameStartEnds.clear();
+  };
 
-  for (const segment of [...segments].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)) {
-    const previous = merged[merged.length - 1];
+  for (const segment of segments) {
+    if (segment.startMs !== currentStart) { flushEnds(); currentStart = segment.startMs; }
+    const previous = latestByKey.get(segment.classificationKey);
     const gapMs = previous ? Math.max(0, segment.startMs - previous.endMs) : Number.POSITIVE_INFINITY;
+    const foreignEnd = first.key === segment.classificationKey ? second.end : first.end;
+    const additionalParts = effectivePartsInRange(segment,
+      Math.max(segment.startMs, coveredEndByKey.get(segment.classificationKey) ?? segment.startMs), segment.endMs);
+    coveredEndByKey.set(segment.classificationKey, Math.max(coveredEndByKey.get(segment.classificationKey) ?? segment.endMs, segment.endMs));
     const canMerge =
       previous &&
-      previous.classificationKey === segment.classificationKey &&
-      gapMs <= maxGapMs;
+      gapMs <= maxGapMs &&
+      !(previous.continuityId && segment.continuityId && previous.continuityId !== segment.continuityId) &&
+      (gapMs === 0 || foreignEnd <= previous.endMs);
+    sameStartEnds.set(segment.classificationKey, Math.max(sameStartEnds.get(segment.classificationKey) ?? Number.NEGATIVE_INFINITY, segment.endMs));
 
     if (!canMerge) {
-      merged.push({ ...segment });
+      const next = { ...segment, effectiveParts: additionalParts,
+        durationSeconds: additionalParts.reduce((total, part) => total + part.durationSeconds, 0) };
+      merged.push(next);
+      latestByKey.set(segment.classificationKey, next);
       continue;
     }
 
-    const gapSeconds = gapMs / 1000;
     previous.endMs = Math.max(previous.endMs, segment.endMs);
-    previous.durationSeconds += gapSeconds + segment.durationSeconds;
-    previous.id = `${previous.id}+${segment.id}`;
+    previous.durationSeconds += additionalParts.reduce((total, part) => total + part.durationSeconds, 0);
+    for (const part of additionalParts) previous.effectiveParts!.push(part);
+    previous.continuityId = segment.continuityId;
   }
 
   return merged;
+}
+
+export function mergeAdjacentFocusSegments(
+  segments: CompiledFocusSegment[],
+  maxGapSeconds = 0,
+): CompiledFocusSegment[] {
+  return mergeSortedFocusSegments(
+    [...segments].sort(compareSegmentTime),
+    maxGapSeconds,
+  );
 }
 
 export function mergeAdjacentPresenceSegments(
@@ -448,9 +489,12 @@ export function mergeAdjacentPresenceSegments(
 ): CompiledPresenceSegment[] {
   const maxGapMs = Math.max(0, Number(maxGapSeconds) || 0) * 1000;
   const merged: CompiledPresenceSegment[] = [];
+  const latestByKey = new Map<string, CompiledPresenceSegment>();
 
-  for (const segment of [...segments].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)) {
-    const previous = merged[merged.length - 1];
+  for (const segment of [...segments].sort(compareSegmentTime)) {
+    // Presence records from different windows can run in parallel. They must
+    // not prevent a window's own consecutive records from being merged.
+    const previous = latestByKey.get(segment.classificationKey);
     const gapMs = previous ? Math.max(0, segment.startMs - previous.endMs) : Number.POSITIVE_INFINITY;
     const canMerge =
       previous &&
@@ -458,16 +502,43 @@ export function mergeAdjacentPresenceSegments(
       gapMs <= maxGapMs;
 
     if (!canMerge) {
-      merged.push({ ...segment });
+      const next = { ...segment, effectiveParts: effectivePartsInRange(segment, segment.startMs, segment.endMs) };
+      merged.push(next);
+      latestByKey.set(segment.classificationKey, next);
       continue;
     }
 
+    const additionalParts = effectivePartsInRange(segment, Math.max(segment.startMs, previous.endMs), segment.endMs);
     previous.endMs = Math.max(previous.endMs, segment.endMs);
-    previous.durationSeconds += gapMs / 1000 + segment.durationSeconds;
+    previous.durationSeconds += additionalParts.reduce((total, part) => total + part.durationSeconds, 0);
+    for (const part of additionalParts) previous.effectiveParts!.push(part);
     previous.isOpen = previous.isOpen || segment.isOpen;
   }
 
   return merged;
+}
+
+function effectivePartsInRange(
+  segment: Pick<CompiledFocusSegment, 'startMs' | 'endMs' | 'durationSeconds' | 'effectiveParts'>,
+  startMs: number, endMs: number,
+) {
+  return (segment.effectiveParts ?? [segment]).flatMap(part => {
+    const start = Math.max(part.startMs, startMs);
+    const end = Math.min(part.endMs, endMs);
+    if (end <= start) return [];
+    return [{ startMs: start, endMs: end, durationSeconds: prorateDurationSeconds(
+      part.startMs, part.endMs, part.durationSeconds, start, end,
+    ) }];
+  });
+}
+
+function clipFocusSegment(segment: CompiledFocusSegment, range: TimeRange): CompiledFocusSegment | null {
+  if (!overlaps(segment.startMs, segment.endMs, range)) return null;
+  const startMs = Math.max(segment.startMs, range.startMs);
+  const endMs = Math.min(segment.endMs, range.endMs);
+  const effectiveParts = effectivePartsInRange(segment, startMs, endMs);
+  const durationSeconds = effectiveParts.reduce((total, part) => total + part.durationSeconds, 0);
+  return durationSeconds > 0 ? { ...segment, startMs, endMs, durationSeconds, effectiveParts } : null;
 }
 
 export function compileMergedFocusSegments(
@@ -485,28 +556,67 @@ export function compileMergedFocusSegments(
     startMs: range.startMs - gapMs,
     endMs: range.endMs + gapMs,
   };
-  return mergeAdjacentFocusSegments(
+  return mergeSortedFocusSegments(
     compileFocusSegments(sessions, profiles, expandedRange),
     maxGapSeconds,
   )
-    .filter(segment => overlaps(segment.startMs, segment.endMs, range))
-    .map(segment => {
-      const clippedStartMs = clamp(segment.startMs, range.startMs, range.endMs);
-      const clippedEndMs = clamp(segment.endMs, range.startMs, range.endMs);
-      return {
-        ...segment,
-        startMs: clippedStartMs,
-        endMs: clippedEndMs,
-        durationSeconds: prorateDurationSeconds(
-          segment.startMs,
-          segment.endMs,
-          segment.durationSeconds,
-          clippedStartMs,
-          clippedEndMs,
-        ),
-      };
-    })
-    .filter(segment => segment.durationSeconds > 0);
+    .map(segment => clipFocusSegment(segment, range))
+    .filter((segment): segment is CompiledFocusSegment => segment !== null);
+}
+
+function compileDailyFocusBuckets(
+  sessions: FocusSession[],
+  profiles: WindowClassificationProfile[],
+  days: number,
+  now: Date,
+  maxGapSeconds: number,
+) {
+  const dayCount = Number.isFinite(days) ? Math.max(0, Math.floor(days)) : 0;
+  const gapMs = Math.max(0, Number(maxGapSeconds) || 0) * 1000;
+  const buckets: Array<{ dateKey: string; range: TimeRange; expandedRange: TimeRange; segments: CompiledFocusSegment[] }> = [];
+  if (!Number.isFinite(now.getTime())) return buckets;
+  for (let index = dayCount - 1; index >= 0; index -= 1) {
+    const date = new Date(now);
+    date.setHours(0, 0, 0, 0);
+    date.setDate(date.getDate() - index);
+    const dateKey = getLocalDateKey(date);
+    const range = getDayRange(dateKey);
+    buckets.push({
+      dateKey, range,
+      expandedRange: { startMs: range.startMs - gapMs, endMs: range.endMs + gapMs },
+      segments: [],
+    });
+  }
+  if (buckets.length === 0) return buckets;
+
+  // Compile and sort the source only once. Bucket each segment into the days
+  // it actually overlaps, rather than rescanning the whole history per day.
+  // Retaining each day's expanded range preserves short-gap boundary handling
+  // and the proportional duration of older records with a shorter effective
+  // focus duration than their wall-clock span.
+  const compiled = compileFocusSegments(sessions, profiles, {
+    startMs: buckets[0].expandedRange.startMs,
+    endMs: buckets[buckets.length - 1].expandedRange.endMs,
+  });
+  for (const segment of compiled) {
+    let low = 0;
+    let high = buckets.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (buckets[middle].expandedRange.endMs <= segment.startMs) low = middle + 1;
+      else high = middle;
+    }
+    for (let index = low; index < buckets.length && buckets[index].expandedRange.startMs < segment.endMs; index += 1) {
+      const clipped = clipFocusSegment(segment, buckets[index].expandedRange);
+      if (clipped) buckets[index].segments.push(clipped);
+    }
+  }
+  for (const bucket of buckets) {
+    bucket.segments = mergeSortedFocusSegments(bucket.segments, maxGapSeconds)
+      .map(segment => clipFocusSegment(segment, bucket.range))
+      .filter((segment): segment is CompiledFocusSegment => segment !== null);
+  }
+  return buckets;
 }
 
 export function buildHeatmap(
@@ -517,28 +627,17 @@ export function buildHeatmap(
   now = new Date(),
   options: MergeOptions = {},
 ): HeatmapDatum[] {
-  const output: HeatmapDatum[] = [];
-  for (let index = days - 1; index >= 0; index -= 1) {
-    const date = new Date(now);
-    date.setHours(0, 0, 0, 0);
-    date.setDate(date.getDate() - index);
-    const dateKey = getLocalDateKey(date);
-    const range = getDayRange(dateKey);
-    const segments = compileMergedFocusSegments(
-      sessions,
-      profiles,
-      range,
-      options.mergeGapSeconds ?? 0,
-    )
-      .filter(segment => category === ALL_HEATMAP_CATEGORIES || segment.category === category);
-    const seconds = segments.reduce((sum, segment) => sum + segment.durationSeconds, 0);
-    output.push({
-      date: dateKey,
-      seconds,
-      minutes: Math.round(seconds / 60),
+  return compileDailyFocusBuckets(sessions, profiles, days, now, options.mergeGapSeconds ?? 0)
+    .map(bucket => {
+      const segments = bucket.segments
+        .filter(segment => category === ALL_HEATMAP_CATEGORIES || segment.category === category);
+      const seconds = segments.reduce((sum, segment) => sum + segment.durationSeconds, 0);
+      return {
+        date: bucket.dateKey,
+        seconds,
+        minutes: Math.round(seconds / 60),
+      };
     });
-  }
-  return output;
 }
 
 export function buildDailyTrend(
@@ -548,26 +647,14 @@ export function buildDailyTrend(
   now = new Date(),
   options: MergeOptions = {},
 ): DailyTrendDatum[] {
-  const output: DailyTrendDatum[] = [];
-  for (let index = days - 1; index >= 0; index -= 1) {
-    const date = new Date(now);
-    date.setHours(0, 0, 0, 0);
-    date.setDate(date.getDate() - index);
-    const dateKey = getLocalDateKey(date);
-    const range = getDayRange(dateKey);
-    const seconds = compileMergedFocusSegments(
-      sessions,
-      profiles,
-      range,
-      options.mergeGapSeconds ?? 0,
-    )
-      .reduce((sum, segment) => sum + segment.durationSeconds, 0);
-    output.push({
-      date: dateKey.slice(5),
-      minutes: Math.round(seconds / 60),
+  return compileDailyFocusBuckets(sessions, profiles, days, now, options.mergeGapSeconds ?? 0)
+    .map(bucket => {
+      const seconds = bucket.segments.reduce((sum, segment) => sum + segment.durationSeconds, 0);
+      return {
+        date: bucket.dateKey.slice(5),
+        minutes: Math.round(seconds / 60),
+      };
     });
-  }
-  return output;
 }
 
 export function buildMultiSeriesDailyTrend(
@@ -578,28 +665,11 @@ export function buildMultiSeriesDailyTrend(
   now = new Date(),
   options: MultiSeriesTrendOptions = {},
 ): MultiSeriesDailyTrendResult {
-  const dayBuckets: Array<{
-    dateKey: string;
-    dateLabel: string;
-    segments: CompiledFocusSegment[];
-  }> = [];
+  const dayBuckets = compileDailyFocusBuckets(sessions, profiles, days, now, options.mergeGapSeconds ?? 0);
   const totals = new Map<string, number>();
-  const mergeGapSeconds = options.mergeGapSeconds ?? 0;
 
-  for (let index = days - 1; index >= 0; index -= 1) {
-    const date = new Date(now);
-    date.setHours(0, 0, 0, 0);
-    date.setDate(date.getDate() - index);
-    const dateKey = getLocalDateKey(date);
-    const range = getDayRange(dateKey);
-    const segments = compileMergedFocusSegments(sessions, profiles, range, mergeGapSeconds);
-    dayBuckets.push({
-      dateKey,
-      dateLabel: dateKey.slice(5),
-      segments,
-    });
-
-    for (const segment of segments) {
+  for (const bucket of dayBuckets) {
+    for (const segment of bucket.segments) {
       const key = displayKey(segment, mode);
       totals.set(key, (totals.get(key) || 0) + segment.durationSeconds);
     }
@@ -625,7 +695,7 @@ export function buildMultiSeriesDailyTrend(
 
   const data = dayBuckets.map(bucket => {
     const row: MultiSeriesDailyTrendDatum = {
-      date: bucket.dateLabel,
+      date: bucket.dateKey.slice(5),
       totalMinutes: 0,
     };
     for (const item of series) {
@@ -656,7 +726,9 @@ export function buildTimelineItems(
   range: TimeRange,
   options: { mergeFocusGapSeconds?: number } = {},
 ): TimelineItem[] {
-  const focusSegments = mergeAdjacentFocusSegments(segments, options.mergeFocusGapSeconds ?? 0);
+  const focusSegments = mergeAdjacentFocusSegments(segments, options.mergeFocusGapSeconds ?? 0)
+    .map(segment => clipFocusSegment(segment, range))
+    .filter((segment): segment is CompiledFocusSegment => segment !== null);
   const focusItems = focusSegments.map(segment => ({
     id: segment.id,
     type: 'focus' as const,
@@ -668,25 +740,26 @@ export function buildTimelineItems(
     durationSeconds: segment.durationSeconds,
   }));
 
-  const powerItems = powerEvents
-    .map(event => {
-      const occurredMs = safeTime(event.occurredAt);
-      return {
-        event,
-        occurredMs,
-      };
-    })
-    .filter(item => Number.isFinite(item.occurredMs) && item.occurredMs >= range.startMs && item.occurredMs <= range.endMs)
-    .map(({ event, occurredMs }) => ({
+  const powerItems = powerEvents.flatMap(event => {
+    const occurredMs = safeTime(event.occurredAt);
+    if (!Number.isFinite(occurredMs)) return [];
+    const originalEndMs = safeTime(event.endAt, occurredMs);
+    const isInterval = originalEndMs > occurredMs;
+    if (isInterval ? !overlaps(occurredMs, originalEndMs, range)
+      : occurredMs < range.startMs || occurredMs >= range.endMs) return [];
+    const startMs = isInterval ? Math.max(occurredMs, range.startMs) : occurredMs;
+    const endMs = isInterval ? Math.min(originalEndMs, range.endMs) : occurredMs;
+    return [{
       id: event.id,
       type: 'power' as const,
       label: event.eventType,
       detail: event.detail,
-      startMs: occurredMs,
-      endMs: occurredMs,
-      durationSeconds: 0,
+      startMs,
+      endMs,
+      durationSeconds: secondsBetween(startMs, endMs),
       markerColor: event.markerColor,
-    }));
+    }];
+  });
 
   return [...focusItems, ...powerItems].sort((a, b) => a.startMs - b.startMs);
 }
@@ -795,7 +868,7 @@ export function buildMonitoringRows(
       existing.focusTime += segment.durationSeconds;
       existing.lastFocus =
         !existing.lastFocus || safeTime(existing.lastFocus) < segment.endMs ? lastFocusIso : existing.lastFocus;
-      existing.longestContinuousFocus = Math.max(existing.longestContinuousFocus, segment.durationSeconds);
+      existing.longestContinuousFocus = Math.max(existing.longestContinuousFocus, secondsBetween(segment.startMs, segment.endMs));
       existing.displayName = segment.displayName;
       existing.objectType = segment.objectType;
       existing.processName = segment.processName;
@@ -810,7 +883,7 @@ export function buildMonitoringRows(
         totalVisible: 0,
         focusTime: segment.durationSeconds,
         lastFocus: lastFocusIso,
-        longestContinuousFocus: segment.durationSeconds,
+        longestContinuousFocus: secondsBetween(segment.startMs, segment.endMs),
         category: segment.category,
       });
     }
@@ -850,7 +923,7 @@ function isAfterAssignment(
 }
 
 function clippedDurationAfterAssignment(
-  segment: Pick<CompiledFocusSegment | CompiledPresenceSegment, 'startMs' | 'endMs' | 'durationSeconds'>,
+  segment: Pick<CompiledFocusSegment | CompiledPresenceSegment, 'startMs' | 'endMs' | 'durationSeconds' | 'effectiveParts'>,
   assignment: ProcessTagAssignment,
 ) {
   if (!isAfterAssignment(segment, assignment)) {
@@ -860,13 +933,8 @@ function clippedDurationAfterAssignment(
   if (!Number.isFinite(assignedAtMs) || assignedAtMs <= segment.startMs) {
     return segment.durationSeconds;
   }
-  return prorateDurationSeconds(
-    segment.startMs,
-    segment.endMs,
-    segment.durationSeconds,
-    assignedAtMs,
-    segment.endMs,
-  );
+  return effectivePartsInRange(segment, assignedAtMs, segment.endMs)
+    .reduce((total, part) => total + part.durationSeconds, 0);
 }
 
 export function buildMonitoringTagStats(state: AppState, options: MergeOptions = {}): MonitoringDerivedTagStat[] {
@@ -919,7 +987,8 @@ export function buildMonitoringTagStats(state: AppState, options: MergeOptions =
       const lastFocusIso = new Date(segment.endMs).toISOString();
       stat.lastFocusAt =
         !stat.lastFocusAt || safeTime(stat.lastFocusAt) < segment.endMs ? lastFocusIso : stat.lastFocusAt;
-      stat.longestContinuousFocusSeconds = Math.max(stat.longestContinuousFocusSeconds, focusSeconds);
+      stat.longestContinuousFocusSeconds = Math.max(stat.longestContinuousFocusSeconds,
+        secondsBetween(Math.max(segment.startMs, safeTime(assignment.assignedAt, segment.startMs)), segment.endMs));
     }
   }
 

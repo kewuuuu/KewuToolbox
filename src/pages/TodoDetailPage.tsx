@@ -1,53 +1,63 @@
 import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
-import { useAppState } from '@/store/AppContext';
+import { useAppUserState } from '@/store/AppContext';
+import { useCollectionItem } from '@/hooks/useCollection';
+import { CollectionStatus } from '@/components/CollectionStatus';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Switch } from '@/components/ui/switch';
 import { ArrowLeft, Bell, Power } from 'lucide-react';
-import { normalizeTodoTask, validateTodoTask } from '@/lib/todo';
+import { getNextReminderOccurrence, normalizeTodoTask, validateTodoTask } from '@/lib/todo';
 import { toast } from 'sonner';
 
 export default function TodoDetailPage() {
   const { id } = useParams<{ id: string }>();
-  const { state, updateTodo } = useAppState();
+  const { state, updateTodo } = useAppUserState();
   const navigate = useNavigate();
-  const todo = state.todos.find(t => t.id === id);
+  const detail = useCollectionItem('todos', id, state.todos.find(t => t.id === id));
+  const todo = detail.item;
   const [insight, setInsight] = useState(todo?.currentInsight || '');
+  const [titleDraft, setTitleDraft] = useState(todo?.title || '');
   const [saveStatus, setSaveStatus] = useState('已保存');
-  const saveTimer = useRef<number>();
+  const saveSequence = useRef(0);
 
   useEffect(() => {
     if (todo) setInsight(todo.currentInsight);
   }, [todo]);
 
   useEffect(() => {
-    return () => {
-      clearTimeout(saveTimer.current);
-    };
-  }, []);
+    setTitleDraft(todo?.title || '');
+  }, [todo?.id, todo?.title]);
+
+  const saveTodo = async (next: NonNullable<typeof todo>) => {
+    const sequence = ++saveSequence.current;
+    setSaveStatus('保存中...');
+    try {
+      if (detail.remote) await detail.save(next);
+      else await updateTodo(next);
+      if (sequence === saveSequence.current) setSaveStatus('已保存');
+    } catch {
+      if (sequence === saveSequence.current) setSaveStatus('保存失败');
+    }
+  };
 
   const handleInsightChange = (value: string) => {
     setInsight(value);
-    setSaveStatus('保存中...');
-    clearTimeout(saveTimer.current);
     if (todo) {
       const nextTodo = normalizeTodoTask({ ...todo, currentInsight: value, updatedAt: new Date().toISOString() });
-      updateTodo(nextTodo);
+      void saveTodo(nextTodo);
     }
-    saveTimer.current = window.setTimeout(() => {
-      setSaveStatus('已保存');
-    }, 800);
   };
 
   if (!todo) {
     return (
       <DashboardLayout pageTitle="待办详情">
         <div className="flex flex-col items-center justify-center py-20">
-          <p className="text-muted-foreground">待办不存在</p>
+          <CollectionStatus {...detail} />
+          {!detail.loading && !detail.error && <p className="text-muted-foreground">待办不存在</p>}
           <Button variant="outline" className="mt-4" onClick={() => navigate('/todos')}>返回列表</Button>
         </div>
       </DashboardLayout>
@@ -55,14 +65,24 @@ export default function TodoDetailPage() {
   }
 
   const handleFieldUpdate = (fields: Partial<typeof todo>) => {
-    const nextTodo = normalizeTodoTask({ ...todo, ...fields, updatedAt: new Date().toISOString() });
-    const error = validateTodoTask(nextTodo);
+    const scheduleChanged = Object.keys(fields).some(key => key.startsWith('reminder') || key === 'scheduledAction');
+    const draft = { ...todo, ...fields, ...(scheduleChanged ? { lastReminderStamp: undefined } : {}), updatedAt: new Date().toISOString() };
+    if (fields.reminderEnabled === true && !todo.reminderEnabled && draft.taskType === '一次性') {
+      const now = Date.now();
+      const next = getNextReminderOccurrence({ ...draft, createdAt: new Date(now).toISOString(),
+        reminderHour: draft.reminderHour ?? 9, reminderMinute: draft.reminderMinute ?? 0, reminderSecond: draft.reminderSecond ?? 0 }, now - 1);
+      if (next) {
+        const date = new Date(next.scheduledAtMs);
+        draft.reminderYear = date.getFullYear(); draft.reminderMonth = date.getMonth() + 1; draft.reminderDay = date.getDate();
+      }
+    }
+    const error = validateTodoTask(draft);
     if (error) {
       toast.error('更新失败', { description: error });
       return;
     }
 
-    updateTodo(nextTodo);
+    void saveTodo(normalizeTodoTask(draft));
   };
 
   return (
@@ -78,7 +98,13 @@ export default function TodoDetailPage() {
             <h3 className="text-sm font-semibold text-foreground">任务设置</h3>
             <div>
               <label className="text-xs text-muted-foreground">标题</label>
-              <Input value={todo.title} onChange={e => handleFieldUpdate({ title: e.target.value })} className="mt-1" />
+              <Input value={titleDraft} onChange={e => setTitleDraft(e.target.value)}
+                onBlur={() => {
+                  handleFieldUpdate({ title: titleDraft });
+                  if (!titleDraft.trim()) setTitleDraft(todo.title);
+                }}
+                onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); }}
+                className="mt-1" />
             </div>
             <div>
               <label className="text-xs text-muted-foreground">类型: {todo.taskType}</label>

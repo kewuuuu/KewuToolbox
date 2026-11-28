@@ -1032,7 +1032,7 @@ function RangeSelector({
 }
 
 export default function AnalyticsPage() {
-  const { state, updateUiState } = useAppState();
+  const { state, updateUiState } = useAppState({ includeRuntime: false });
   const analyticsUi = state.uiState.analytics;
   const inputUi = state.uiState.inputActivity;
   const today = getLocalDateKey();
@@ -1069,6 +1069,9 @@ export default function AnalyticsPage() {
   });
   const [activityDateKeys, setActivityDateKeys] = useState<string[]>([]);
   const [analyticsSummary, setAnalyticsSummary] = useState<AnalyticsSummaryResult | null>(null);
+  const [analyticsError, setAnalyticsError] = useState(false);
+  const profileCategorySignature = useMemo(() => JSON.stringify(state.profiles.map(profile =>
+    [profile.classificationKey, profile.displayName, profile.category])), [state.profiles]);
 
   useEffect(() => {
     if (!window.desktopApi?.isElectron || !window.desktopApi.getActivityDateKeys) {
@@ -1093,7 +1096,7 @@ export default function AnalyticsPage() {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [state.dataDirectoryPath]);
 
   useEffect(() => {
     if (!electronActivityEnabled || analyticsSummaryEnabled) {
@@ -1142,7 +1145,12 @@ export default function AnalyticsPage() {
     }
 
     let disposed = false;
+    let loading = false;
+    setAnalyticsSummary(null);
+    setAnalyticsError(false);
     const load = async () => {
+      if (disposed || loading) return;
+      loading = true;
       try {
         const result = await window.desktopApi!.getAnalyticsSummary({
           startDate,
@@ -1152,21 +1160,28 @@ export default function AnalyticsPage() {
           windowLimit: windowItemLimit,
           timelineLimit: 120,
         });
-        if (!disposed && result?.ok) {
+        if (!result?.ok) throw new Error('query_failed');
+        if (!disposed) {
           setAnalyticsSummary(result);
+          setAnalyticsError(false);
         }
       } catch {
         if (!disposed) {
-          setAnalyticsSummary(null);
+          setAnalyticsError(true);
         }
+      } finally {
+        loading = false;
       }
     };
 
     void load();
+    const timer = window.setInterval(load, 5000);
     return () => {
       disposed = true;
+      window.clearInterval(timer);
     };
-  }, [analyticsSummaryEnabled, endDate, startDate, summaryHeatmapCategory, summaryInputMetric, windowItemLimit]);
+  }, [analyticsSummaryEnabled, endDate, startDate, summaryHeatmapCategory, summaryInputMetric, windowItemLimit,
+    state.dataDirectoryPath, state.preferences.recordWindowThresholdSeconds, profileCategorySignature]);
   const activitySessions = electronActivityEnabled ? activityData.sessions : state.sessions;
   const activityInputTimeline = electronActivityEnabled
     ? activityData.inputActivityTimeline
@@ -1319,9 +1334,7 @@ export default function AnalyticsPage() {
       const limit = timelineDisplayMode === 'window' ? windowItemLimit : 80;
       return summaryFocus.timelineItems.slice(0, limit);
     }
-    const segments = compileFocusSegments(activitySessions, state.profiles, range).filter(segment =>
-      timelineDisplayMode === 'category' ? true : true,
-    );
+    const segments = compileFocusSegments(activitySessions, state.profiles, range);
     const limit = timelineDisplayMode === 'window' ? windowItemLimit : 80;
     return buildTimelineItems(segments, state.powerEvents, range, { mergeFocusGapSeconds: mergeGapSeconds })
       .slice(-limit)
@@ -1424,6 +1437,8 @@ export default function AnalyticsPage() {
   return (
     <DashboardLayout pageTitle="数据统计">
       <div className="max-w-7xl mx-auto space-y-4">
+        {analyticsSummaryEnabled && (analyticsError || !analyticsSummary) &&
+          <p role="status" className="text-sm text-muted-foreground">{analyticsError ? '读取统计失败，正在重试。' : '正在加载统计...'}</p>}
         <div className="flex flex-wrap items-center gap-3">
           <RangeSelector
             startDate={startDate}
@@ -1532,6 +1547,8 @@ export default function AnalyticsPage() {
               <Card className="p-4 bg-card border-border">
                 <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
                   <h3 className="text-sm font-semibold text-foreground">小时活动</h3>
+                  {(summaryFocus?.hourly?.[hourlyDisplayMode]?.bucketSeconds ?? 3600) > 3600 &&
+                    <span className="text-xs text-muted-foreground">每列合并 {Math.round((summaryFocus?.hourly?.[hourlyDisplayMode]?.bucketSeconds ?? 3600) / 3600)} 小时</span>}
                   <div className="flex items-center gap-2">
                     <DisplayModeToggle value={hourlyDisplayMode} onChange={mode => setChartMode('hourlyDisplayMode', mode)} />
                     <div className="flex rounded-lg border border-border overflow-hidden">

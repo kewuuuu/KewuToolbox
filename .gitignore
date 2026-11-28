@@ -30,3 +30,5 @@ bin/
 obj/
 /reference-repos/
 /native/**/target/
+/output/playwright/
+/output/

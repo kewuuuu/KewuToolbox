@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Clipboard, Copy, FileQuestion, History, Image as ImageIcon, Info, Pipette, Type as TypeIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
@@ -149,28 +149,33 @@ export default function ClipboardPage() {
   const imageViewportRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const magnifierActiveRef = useRef(false);
+  const clipboardRevisionRef = useRef(0);
 
   const isElectron = Boolean(window.desktopApi?.isElectron);
 
-  const refreshClipboard = async () => {
+  const refreshClipboard = useCallback(async () => {
     if (!window.desktopApi?.getClipboardCurrent) {
       return;
     }
+    const revision = ++clipboardRevisionRef.current;
     try {
       const [nextCurrent, nextHistory] = await Promise.all([
         window.desktopApi.getClipboardCurrent(),
         window.desktopApi.getClipboardHistory?.() ?? Promise.resolve([]),
       ]);
-      setCurrent(nextCurrent);
-      setHistory(nextHistory);
+      if (revision === clipboardRevisionRef.current) {
+        setCurrent(nextCurrent);
+        setHistory(nextHistory);
+      }
     } catch (error) {
       toast.error('读取剪贴板失败', { description: error instanceof Error ? error.message : String(error) });
     }
-  };
+  }, []);
 
   useEffect(() => {
     void refreshClipboard();
     const unsubscribe = window.desktopApi?.onClipboardChanged?.(payload => {
+      clipboardRevisionRef.current += 1;
       if (payload.current) {
         setCurrent(payload.current);
       }
@@ -178,23 +183,18 @@ export default function ClipboardPage() {
         setHistory(payload.history);
       }
     });
-    const timer = window.setInterval(() => {
-      void refreshClipboard();
-    }, 1200);
     return () => {
+      clipboardRevisionRef.current += 1;
       unsubscribe?.();
-      window.clearInterval(timer);
     };
-  }, []);
+  }, [refreshClipboard]);
 
   useEffect(() => {
     if (current?.kind === 'text') {
       setTextDraft(current.text || '');
     }
-    if (current?.kind !== 'image') {
-      setColor(null);
-      setMagnifier({ active: false, displayX: 0, displayY: 0, imageX: 0, imageY: 0 });
-    }
+    setColor(null);
+    setMagnifier({ active: false, displayX: 0, displayY: 0, imageX: 0, imageY: 0 });
   }, [current?.id, current?.kind, current?.text]);
 
   useEffect(() => {
@@ -256,6 +256,7 @@ export default function ClipboardPage() {
       return;
     }
     const rect = image.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || !image.complete || canvas.width !== current.image.width || canvas.height !== current.image.height) return;
     const displayX = Math.max(0, Math.min(rect.width, event.clientX - rect.left));
     const displayY = Math.max(0, Math.min(rect.height, event.clientY - rect.top));
     const imageX = Math.max(0, Math.min(current.image.width - 1, Math.floor((displayX / rect.width) * current.image.width)));
@@ -315,7 +316,7 @@ export default function ClipboardPage() {
     }
   };
 
-  const restoreHistoryItem = async (item: ClipboardSnapshot) => {
+  const restoreHistoryItemUnchecked = async (item: ClipboardSnapshot) => {
     if (!window.desktopApi?.writeClipboardItem) {
       toast.error('当前环境不支持写入剪贴板');
       return;
@@ -347,6 +348,14 @@ export default function ClipboardPage() {
       return;
     }
     toast.error('复制历史项失败', { description: result.detail || result.error });
+  };
+
+  const restoreHistoryItem = async (item: ClipboardSnapshot) => {
+    try {
+      await restoreHistoryItemUnchecked(item);
+    } catch (error) {
+      toast.error('复制历史项失败', { description: error instanceof Error ? error.message : String(error) });
+    }
   };
 
   const renderCurrentContent = () => {

@@ -46,9 +46,10 @@ function formatDurationSeconds(seconds: number) {
 }
 
 export default function FocusSubjectsPage() {
-  const { state, addSubject, updateSubject, deleteSubject, addToQueue, updateUiState } = useAppState();
-  const electronActivityEnabled = Boolean(window.desktopApi?.isElectron && window.desktopApi.getActivityData);
+  const { state, addSubject, updateSubject, deleteSubject, addToQueue, updateUiState } = useAppState({ includeRuntime: false });
+  const electronActivityEnabled = Boolean(window.desktopApi?.isElectron && window.desktopApi.getFocusTotals);
   const [todaySessions, setTodaySessions] = useState(state.sessions);
+  const [focusTotals, setFocusTotals] = useState<Array<{ classificationKey: string; seconds: number }>>([]);
   const focusSubjectsUi = state.uiState.focusSubjects;
   const updateFocusSubjectsUi = (partial: Partial<typeof focusSubjectsUi>) => {
     updateUiState({
@@ -107,7 +108,7 @@ export default function FocusSubjectsPage() {
     }
 
     const now = new Date().toISOString();
-    const safeMinutes = Number.isFinite(defaultMinutes) ? Math.max(1, Math.floor(defaultMinutes)) : 25;
+    const safeMinutes = Number.isFinite(defaultMinutes) ? Math.max(1, Math.min(240, Math.floor(defaultMinutes))) : 25;
 
     if (editing) {
       updateSubject({
@@ -214,22 +215,24 @@ export default function FocusSubjectsPage() {
     }
 
     let disposed = false;
+    let loading = false;
     const load = async () => {
+      if (disposed || loading) return;
+      loading = true;
       const todayStart = new Date();
       todayStart.setHours(0, 0, 0, 0);
       try {
-        const result = await window.desktopApi!.getActivityData({
+        const result = await window.desktopApi!.getFocusTotals({
           startMs: todayStart.getTime(),
           endMs: Date.now(),
-          limit: 50000,
         });
         if (!disposed && result?.ok) {
-          setTodaySessions(result.sessions || []);
+          setFocusTotals(result.totals || []);
         }
       } catch {
-        if (!disposed) {
-          setTodaySessions([]);
-        }
+        // Keep the most recent successful result during a transient IPC failure.
+      } finally {
+        loading = false;
       }
     };
 
@@ -239,7 +242,7 @@ export default function FocusSubjectsPage() {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [electronActivityEnabled]);
+  }, [electronActivityEnabled, state.dataDirectoryPath]);
 
   const todayFocusSegments = useMemo(() => {
     const todayStart = new Date();
@@ -255,7 +258,16 @@ export default function FocusSubjectsPage() {
     );
   }, [recordGapSeconds, state.profiles, todaySessions]);
 
+  const focusProfileMap = useMemo(() => new Map(state.profiles.map(profile => [profile.classificationKey, profile])), [state.profiles]);
   const getSubjectFocusTime = (subject: FocusSubject) => {
+    if (electronActivityEnabled) {
+      return focusTotals.reduce((sum, total) => {
+        const profile = focusProfileMap.get(total.classificationKey);
+        const matches = subject.windowGroup.some(item => item.classificationKey === total.classificationKey ||
+          (profile && matchesWindowGroupItem(item, profile)));
+        return sum + (matches ? total.seconds : 0);
+      }, 0);
+    }
     return todayFocusSegments
       .filter(segment =>
         subject.windowGroup.some(item =>
@@ -373,6 +385,7 @@ export default function FocusSubjectsPage() {
                   <Input
                     type="number"
                     min={1}
+                    max={240}
                     value={defaultMinutes}
                     onChange={event => setDefaultMinutes(Number(event.target.value))}
                     className="mt-1 w-full min-w-0"

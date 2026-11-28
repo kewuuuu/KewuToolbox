@@ -45,7 +45,7 @@ export default function PomodoroPage() {
   const offTargetSeconds = runtime.offTargetSeconds;
 
   const totalSeconds = getFocusSecondsForIndex(state.queue, currentQueueIdx);
-  const progress = totalSeconds > 0 ? ((totalSeconds - secondsLeft) / totalSeconds) * 100 : 0;
+  const progress = totalSeconds > 0 ? Math.max(0, Math.min(100, ((totalSeconds - secondsLeft) / totalSeconds) * 100)) : 0;
   const isPreStartState = !isRunning && !hasStartedCurrentStage;
 
   const handleStart = () => {
@@ -137,8 +137,8 @@ export default function PomodoroPage() {
 
     const reachedTail = currentQueueIdx + 1 >= state.queue.length;
     const nextQueueIdx = reachedTail ? 0 : currentQueueIdx + 1;
-    const nextCycle = reachedTail ? currentCycle + 1 : currentCycle;
-    const shouldKeepRunning = isRunning || hasStartedCurrentStage;
+    const nextCycle = 1;
+    const shouldKeepRunning = isRunning;
     const nowMs = Date.now();
     const nextSeconds = getFocusSecondsForIndex(state.queue, nextQueueIdx);
 
@@ -146,7 +146,7 @@ export default function PomodoroPage() {
       pomodoro: {
         ...runtime,
         isRunning: shouldKeepRunning,
-        hasStartedCurrentStage: shouldKeepRunning,
+        hasStartedCurrentStage,
         currentQueueIdx: nextQueueIdx,
         currentCycle: nextCycle,
         secondsLeft: nextSeconds,

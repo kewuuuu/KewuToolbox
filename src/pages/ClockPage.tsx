@@ -1,12 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ListPagination } from '@/components/ListPagination';
+import { useListPagination } from '@/hooks/useListPagination';
+import { useCollectionPage, mutateCollection } from '@/hooks/useCollection';
+import { CollectionStatus } from '@/components/CollectionStatus';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
-import { useAppState } from '@/store/AppContext';
+import { useAppSelector, useAppUserState } from '@/store/AppContext';
 import { CountdownTask, StopwatchLap, StopwatchRecord } from '@/types';
-import { playSoundById, resolveSoundPlaybackForEvent } from '@/lib/sound';
+import { calcCountdownRemaining } from '@/hooks/useCountdownTimer';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { CommitInput } from '@/components/CommitInput';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   AlertDialog,
@@ -26,7 +31,7 @@ type ClockTab = 'stopwatch' | 'countdown' | 'records';
 const FALLBACK_COUNTDOWN_SECONDS = 5 * 60;
 
 function makeId(prefix: string) {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return `${prefix}-${crypto.randomUUID()}`;
 }
 
 function toClockTab(input: string | null): ClockTab {
@@ -64,21 +69,6 @@ function formatDateTime(iso: string) {
   });
 }
 
-function calcCountdownRemaining(task: CountdownTask, nowMs: number) {
-  if (!task.isRunning || !task.runStartedAt) {
-    return Math.max(0, Math.floor(task.remainingSeconds));
-  }
-  const startedAtMs = new Date(task.runStartedAt).getTime();
-  if (!Number.isFinite(startedAtMs)) {
-    return Math.max(0, Math.floor(task.remainingSeconds));
-  }
-  const base = Number.isFinite(task.runInitialRemainingSeconds)
-    ? Math.max(0, Math.floor(task.runInitialRemainingSeconds ?? task.remainingSeconds))
-    : Math.max(0, Math.floor(task.remainingSeconds));
-  const elapsedSeconds = (nowMs - startedAtMs) / 1000;
-  return Math.max(0, Math.ceil(base - elapsedSeconds));
-}
-
 function getStopwatchElapsedMs(runtime: {
   isRunning: boolean;
   elapsedMs: number;
@@ -97,26 +87,41 @@ export default function ClockPage() {
     setCountdownTasks,
     updateUiState,
     updateRuntimeState,
-  } = useAppState();
+  } = useAppUserState();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = toClockTab(searchParams.get('tab'));
   const [pendingDeleteRecordId, setPendingDeleteRecordId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [savingStopwatch, setSavingStopwatch] = useState(false);
+  const savingStopwatchRef = useRef(false);
+  const stopwatchSaveIdRef = useRef<{ session: string; id: string } | null>(null);
+  const mountedRef = useRef(true);
+  const directoryRef = useRef(state.dataDirectoryPath);
+  directoryRef.current = state.dataDirectoryPath;
+  const durationDraftRef = useRef(new Map<string, number>());
 
-  const stopwatchRuntime = state.runtimeState.stopwatch;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const stopwatchRuntime = useAppSelector(value => value.state.runtimeState.stopwatch);
+  const latestStopwatchRef = useRef(stopwatchRuntime);
+  latestStopwatchRef.current = stopwatchRuntime;
   const isStopwatchRunning = stopwatchRuntime.isRunning;
   const stopwatchElapsedMs = getStopwatchElapsedMs(stopwatchRuntime, nowMs);
 
   useEffect(() => {
-    if (!isStopwatchRunning) {
+    if (!isStopwatchRunning || tab !== 'stopwatch') {
       return;
     }
+    setNowMs(Date.now());
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 20);
     return () => clearInterval(timer);
-  }, [isStopwatchRunning]);
+  }, [isStopwatchRunning, tab]);
 
   const sortedRecords = useMemo(
     () =>
@@ -126,117 +131,37 @@ export default function ClockPage() {
     [state.stopwatchRecords],
   );
 
+  const remote = Boolean(window.desktopApi?.isElectron);
+  const localRecords = useListPagination(sortedRecords);
+  const localCountdowns = useListPagination(state.countdownTasks);
+  const remoteRecords = useCollectionPage('stopwatchRecords', { sort: 'startedAt', direction: 'desc' }, tab === 'records');
+  const remoteCountdowns = useCollectionPage('countdownTasks', {}, tab === 'countdown');
+  const recordPagination = remote ? remoteRecords : localRecords;
+  const countdownPagination = remote ? remoteCountdowns : localCountdowns;
+  useEffect(() => {
+    for (const task of countdownPagination.pageItems) {
+      const key = `${state.dataDirectoryPath}:${task.id}`;
+      if (durationDraftRef.current.get(key) === task.durationSeconds) durationDraftRef.current.delete(key);
+    }
+  }, [countdownPagination.pageItems, state.dataDirectoryPath]);
+  useEffect(() => {
+    if (tab !== 'countdown') return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [tab]);
+  const saveCountdown = async (task: CountdownTask) => {
+    if (remote) await mutateCollection({ collection: 'countdownTasks', operation: 'upsert', item: task, expectedDataDirectoryPath: state.dataDirectoryPath });
+    else setCountdownTasks(state.countdownTasks.some(item => item.id === task.id)
+      ? state.countdownTasks.map(item => item.id === task.id ? task : item) : [task, ...state.countdownTasks]);
+  };
+
   const updateTab = (nextTab: string) => {
     const normalized = toClockTab(nextTab);
     setSearchParams({ tab: normalized });
   };
 
-  const pushSystemNotification = useCallback(async (title: string, body: string) => {
-    if (window.desktopApi?.notify) {
-      try {
-        await window.desktopApi.notify({ title, body });
-        return;
-      } catch {
-        // Fall through to renderer notification.
-      }
-    }
-
-    if (!('Notification' in window)) {
-      return;
-    }
-    if (Notification.permission === 'granted') {
-      new Notification(title, { body });
-      return;
-    }
-    if (Notification.permission === 'default') {
-      const permission = await Notification.requestPermission();
-      if (permission === 'granted') {
-        new Notification(title, { body });
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    const hasRunningCountdown = state.countdownTasks.some(task => task.isRunning && !task.completed);
-    if (!hasRunningCountdown) {
-      return;
-    }
-
-    const tick = window.setInterval(() => {
-      const currentNowMs = Date.now();
-      const nowIso = new Date(currentNowMs).toISOString();
-      let changed = false;
-      const completedTitles: string[] = [];
-      const nextTasks: CountdownTask[] = [];
-
-      for (const task of state.countdownTasks) {
-        if (!task.isRunning || task.completed) {
-          nextTasks.push(task);
-          continue;
-        }
-
-        const remainingSeconds = calcCountdownRemaining(task, currentNowMs);
-        if (remainingSeconds > 0) {
-          if (remainingSeconds === task.remainingSeconds) {
-            nextTasks.push(task);
-            continue;
-          }
-          changed = true;
-          nextTasks.push({
-            ...task,
-            remainingSeconds,
-            updatedAt: nowIso,
-          });
-          continue;
-        }
-
-        changed = true;
-        completedTitles.push(task.title);
-        if (state.preferences.countdownCompletedTaskBehavior === 'delete') {
-          continue;
-        }
-        nextTasks.push({
-          ...task,
-          isRunning: false,
-          completed: true,
-          remainingSeconds: 0,
-          runStartedAt: undefined,
-          runInitialRemainingSeconds: undefined,
-          completedAt: nowIso,
-          updatedAt: nowIso,
-        });
-      }
-
-      if (!changed) {
-        return;
-      }
-
-      setCountdownTasks(nextTasks);
-
-      for (const title of completedTitles) {
-        toast.success('倒计时已完成', { description: title });
-        void pushSystemNotification('倒计时到点提醒', `${title} 已完成`);
-        const playback = resolveSoundPlaybackForEvent(state.pomodoroSettings, state.soundFiles, 'countdown');
-        void playSoundById(state.soundFiles, {
-          enabled: true,
-          soundFileId: playback.soundFileId,
-          eventVolumeMultiplier: playback.eventVolumeMultiplier,
-        });
-      }
-    }, 200);
-
-    return () => clearInterval(tick);
-  }, [
-    pushSystemNotification,
-    setCountdownTasks,
-    state.countdownTasks,
-    state.pomodoroSettings,
-    state.preferences.countdownCompletedTaskBehavior,
-    state.soundFiles,
-  ]);
-
   const handleStartStopwatch = () => {
-    if (isStopwatchRunning) {
+    if (savingStopwatchRef.current || isStopwatchRunning) {
       return;
     }
     const startedAtMs = Date.now();
@@ -251,7 +176,7 @@ export default function ClockPage() {
   };
 
   const handlePauseStopwatch = () => {
-    if (!isStopwatchRunning) {
+    if (savingStopwatchRef.current || !isStopwatchRunning) {
       return;
     }
     const currentElapsedMs = getStopwatchElapsedMs(stopwatchRuntime, Date.now());
@@ -267,6 +192,7 @@ export default function ClockPage() {
   };
 
   const handleResetStopwatch = () => {
+    if (savingStopwatchRef.current) return;
     updateRuntimeState({
       stopwatch: {
         isRunning: false,
@@ -280,7 +206,7 @@ export default function ClockPage() {
   };
 
   const handleLap = () => {
-    if (!isStopwatchRunning) {
+    if (savingStopwatchRef.current || !isStopwatchRunning) {
       return;
     }
     const currentElapsedMs = getStopwatchElapsedMs(stopwatchRuntime, Date.now());
@@ -305,6 +231,7 @@ export default function ClockPage() {
   };
 
   const handleUpdateLapNote = (lapId: string, note: string) => {
+    if (savingStopwatchRef.current) return;
     updateRuntimeState({
       stopwatch: {
         ...stopwatchRuntime,
@@ -313,7 +240,8 @@ export default function ClockPage() {
     });
   };
 
-  const handleSaveStopwatchRecord = () => {
+  const handleSaveStopwatchRecord = async () => {
+    if (savingStopwatchRef.current) return;
     const finalElapsedMs = getStopwatchElapsedMs(stopwatchRuntime, Date.now());
     if (!stopwatchRuntime.sessionStartedAt || finalElapsedMs <= 0) {
       toast.error('秒表尚未开始或时长为 0');
@@ -321,9 +249,14 @@ export default function ClockPage() {
     }
 
     const endIso = new Date().toISOString();
+    const savedDirectory = state.dataDirectoryPath;
+    const savedSession = stopwatchRuntime.sessionStartedAt;
+    if (stopwatchSaveIdRef.current?.session !== savedSession) {
+      stopwatchSaveIdRef.current = { session: savedSession, id: makeId('sw') };
+    }
     const defaultName = `${formatDateTime(stopwatchRuntime.sessionStartedAt)} - ${formatDateTime(endIso)}`;
     const record: StopwatchRecord = {
-      id: makeId('sw'),
+      id: stopwatchSaveIdRef.current.id,
       name: defaultName,
       startedAt: stopwatchRuntime.sessionStartedAt,
       endedAt: endIso,
@@ -332,34 +265,64 @@ export default function ClockPage() {
       createdAt: endIso,
       updatedAt: endIso,
     };
-    setStopwatchRecords([record, ...state.stopwatchRecords]);
+    savingStopwatchRef.current = true;
+    setSavingStopwatch(true);
+    // Freeze the session being saved; a failed write retains it for retry.
+    updateRuntimeState({ stopwatch: { ...stopwatchRuntime, isRunning: false,
+      elapsedMs: finalElapsedMs, runStartedAtMs: undefined } });
+    setNowMs(Date.now());
+    try {
+    if (remote) await mutateCollection({ collection: 'stopwatchRecords', operation: 'upsert', item: record, expectedDataDirectoryPath: state.dataDirectoryPath });
+    else setStopwatchRecords([record, ...state.stopwatchRecords]);
+    stopwatchSaveIdRef.current = null;
     toast.success('已保存秒表记录');
-    handleResetStopwatch();
-    setSearchParams({ tab: 'records' });
+    if (mountedRef.current && directoryRef.current === savedDirectory &&
+      latestStopwatchRef.current.sessionStartedAt === savedSession) {
+      savingStopwatchRef.current = false;
+      handleResetStopwatch();
+      setSearchParams({ tab: 'records' });
+    }
+    } catch { toast.error('保存秒表记录失败，请重试'); }
+    finally {
+      savingStopwatchRef.current = false;
+      if (mountedRef.current) setSavingStopwatch(false);
+    }
   };
 
-  const handleRenameRecord = (recordId: string, name: string) => {
+  const handleRenameRecord = async (recordId: string, name: string) => {
     const trimmed = name.trim();
     if (!trimmed) {
-      return;
+      return false;
     }
     const nowIso = new Date().toISOString();
+    if (remote) {
+      const record = recordPagination.pageItems.find(item => item.id === recordId);
+      if (!record) return false;
+      try {
+        await mutateCollection({ collection: 'stopwatchRecords', operation: 'patch', id: recordId, changes: { name: trimmed, updatedAt: nowIso }, expectedDataDirectoryPath: state.dataDirectoryPath });
+        return true;
+      } catch { toast.error('重命名失败，请重试'); return false; }
+    }
     setStopwatchRecords(
       state.stopwatchRecords.map(record =>
         record.id === recordId ? { ...record, name: trimmed, updatedAt: nowIso } : record,
       ),
     );
+    return true;
   };
 
-  const handleDeleteRecord = (recordId: string) => {
-    setStopwatchRecords(state.stopwatchRecords.filter(record => record.id !== recordId));
-    setPendingDeleteRecordId(null);
+  const handleDeleteRecord = async (recordId: string) => {
+    try {
+      if (remote) await mutateCollection({ collection: 'stopwatchRecords', operation: 'delete', id: recordId, expectedDataDirectoryPath: state.dataDirectoryPath });
+      else setStopwatchRecords(state.stopwatchRecords.filter(record => record.id !== recordId));
+      setPendingDeleteRecordId(null);
+    } catch { toast.error('删除秒表记录失败，请重试'); }
   };
 
-  const handleCreateCountdownTask = () => {
+  const handleCreateCountdownTask = async () => {
     const durationRaw = Number(state.uiState.clock.newCountdownSeconds);
-    if (!Number.isFinite(durationRaw) || durationRaw <= 0) {
-      toast.error('倒计时秒数必须大于 0');
+    if (!Number.isSafeInteger(Math.floor(durationRaw)) || Math.floor(durationRaw) < 1) {
+      toast.error('倒计时秒数必须至少为 1，且为有效整数');
       return;
     }
     const durationSeconds = Math.floor(durationRaw);
@@ -374,79 +337,51 @@ export default function ClockPage() {
       createdAt: nowIso,
       updatedAt: nowIso,
     };
-    setCountdownTasks([task, ...state.countdownTasks]);
+    try {
+    await saveCountdown(task);
     updateUiState({
       clock: {
         newCountdownTitle: '',
         newCountdownSeconds: String(FALLBACK_COUNTDOWN_SECONDS),
       },
     });
+    } catch { toast.error('创建倒计时失败，请重试'); }
   };
 
-  const handleUpdateCountdownTask = (taskId: string, patch: Partial<CountdownTask>) => {
-    const nowIso = new Date().toISOString();
-    setCountdownTasks(
-      state.countdownTasks.map(task =>
-        task.id === taskId ? { ...task, ...patch, updatedAt: nowIso } : task,
-      ),
-    );
+  const handleUpdateCountdownTask = async (taskId: string, patch: Partial<CountdownTask>) => {
+    const task = countdownPagination.pageItems.find(item => item.id === taskId);
+    if (!task) return false;
+    try {
+      if (remote) await mutateCollection({ collection: 'countdownTasks', operation: 'patch', id: taskId,
+        changes: { ...patch, updatedAt: new Date().toISOString() }, expectedDataDirectoryPath: state.dataDirectoryPath });
+      else await saveCountdown({ ...task, ...patch, updatedAt: new Date().toISOString() });
+      return true;
+    } catch { toast.error('保存倒计时失败，请重试'); return false; }
   };
 
-  const handleToggleCountdownRunning = (taskId: string) => {
+  const handleToggleCountdownRunning = async (taskId: string) => {
     const currentNowMs = Date.now();
     const nowIso = new Date(currentNowMs).toISOString();
-    setCountdownTasks(
-      state.countdownTasks.map(task => {
-        if (task.id !== taskId || task.completed) {
-          return task;
-        }
-        if (!task.isRunning) {
-          return {
-            ...task,
-            isRunning: true,
-            runStartedAt: nowIso,
-            runInitialRemainingSeconds: Math.max(0, Math.floor(task.remainingSeconds)),
-            updatedAt: nowIso,
-          };
-        }
-
-        const remainingSeconds = calcCountdownRemaining(task, currentNowMs);
-        return {
-          ...task,
-          isRunning: false,
-          remainingSeconds,
-          runStartedAt: undefined,
-          runInitialRemainingSeconds: undefined,
-          updatedAt: nowIso,
-        };
-      }),
-    );
+    const task = countdownPagination.pageItems.find(item => item.id === taskId);
+    if (!task || task.completed) return;
+    await handleUpdateCountdownTask(taskId, !task.isRunning
+      ? { isRunning: true, runStartedAt: nowIso, runInitialRemainingSeconds: Math.max(0, Math.floor(task.remainingSeconds)) }
+      : { isRunning: false, remainingSeconds: calcCountdownRemaining(task, currentNowMs), runStartedAt: undefined, runInitialRemainingSeconds: undefined });
   };
 
-  const handleApplyCountdownDuration = (taskId: string) => {
-    const nowIso = new Date().toISOString();
-    setCountdownTasks(
-      state.countdownTasks.map(task => {
-        if (task.id !== taskId || task.isRunning) {
-          return task;
-        }
-        const normalizedDuration = Math.max(1, Math.floor(task.durationSeconds));
-        return {
-          ...task,
-          durationSeconds: normalizedDuration,
-          remainingSeconds: normalizedDuration,
-          completed: false,
-          completedAt: undefined,
-          runStartedAt: undefined,
-          runInitialRemainingSeconds: undefined,
-          updatedAt: nowIso,
-        };
-      }),
-    );
+  const handleApplyCountdownDuration = async (taskId: string) => {
+    const task = countdownPagination.pageItems.find(item => item.id === taskId);
+    if (!task || task.isRunning) return;
+    const normalizedDuration = durationDraftRef.current.get(`${state.dataDirectoryPath}:${taskId}`) ?? Math.max(1, Math.floor(task.durationSeconds));
+    await handleUpdateCountdownTask(taskId, { durationSeconds: normalizedDuration, remainingSeconds: normalizedDuration,
+      completed: false, completedAt: undefined, runStartedAt: undefined, runInitialRemainingSeconds: undefined });
   };
 
-  const handleDeleteCountdownTask = (taskId: string) => {
-    setCountdownTasks(state.countdownTasks.filter(task => task.id !== taskId));
+  const handleDeleteCountdownTask = async (taskId: string) => {
+    try {
+      if (remote) await mutateCollection({ collection: 'countdownTasks', operation: 'delete', id: taskId, expectedDataDirectoryPath: state.dataDirectoryPath });
+      else setCountdownTasks(state.countdownTasks.filter(task => task.id !== taskId));
+    } catch { toast.error('删除倒计时失败，请重试'); }
   };
 
   return (
@@ -468,24 +403,24 @@ export default function ClockPage() {
                 </div>
                 <div className="flex items-center justify-center gap-2">
                   {!isStopwatchRunning ? (
-                    <Button onClick={handleStartStopwatch} className="gap-1">
+                    <Button onClick={handleStartStopwatch} disabled={savingStopwatch} className="gap-1">
                       <Play className="w-4 h-4" />
                       开始
                     </Button>
                   ) : (
-                    <Button onClick={handlePauseStopwatch} variant="secondary" className="gap-1">
+                    <Button onClick={handlePauseStopwatch} disabled={savingStopwatch} variant="secondary" className="gap-1">
                       <Pause className="w-4 h-4" />
                       暂停
                     </Button>
                   )}
-                  <Button onClick={handleLap} variant="outline" disabled={!isStopwatchRunning}>
+                  <Button onClick={handleLap} variant="outline" disabled={savingStopwatch || !isStopwatchRunning}>
                     断点
                   </Button>
-                  <Button onClick={handleSaveStopwatchRecord} variant="outline" disabled={stopwatchElapsedMs <= 0}>
+                  <Button onClick={handleSaveStopwatchRecord} variant="outline" disabled={savingStopwatch || stopwatchElapsedMs <= 0}>
                     <Save className="w-4 h-4 mr-1" />
-                    结束并保存
+                    {savingStopwatch ? '保存中...' : '结束并保存'}
                   </Button>
-                  <Button onClick={handleResetStopwatch} variant="ghost">
+                  <Button onClick={handleResetStopwatch} disabled={savingStopwatch} variant="ghost">
                     <RotateCcw className="w-4 h-4 mr-1" />
                     重置
                   </Button>
@@ -507,6 +442,7 @@ export default function ClockPage() {
                           value={lap.note}
                           onChange={event => handleUpdateLapNote(lap.id, event.target.value)}
                           placeholder="备注"
+                          disabled={savingStopwatch}
                           className="h-8"
                         />
                       </div>
@@ -518,6 +454,7 @@ export default function ClockPage() {
           </TabsContent>
 
           <TabsContent value="countdown">
+            {remote && <CollectionStatus {...remoteCountdowns} />}
             <Card className="p-5 bg-card border-border space-y-4">
               <div className="space-y-2">
                 <h3 className="text-sm font-semibold text-foreground">新建倒计时任务</h3>
@@ -561,10 +498,10 @@ export default function ClockPage() {
               </div>
 
               <div className="space-y-2">
-                {state.countdownTasks.length === 0 ? (
+                {countdownPagination.total === 0 && !remoteCountdowns.loading ? (
                   <p className="text-xs text-muted-foreground py-4 text-center">暂无倒计时任务</p>
                 ) : (
-                  state.countdownTasks.map(task => (
+                  countdownPagination.pageItems.map(task => (
                     <div
                       key={task.id}
                       className={`p-3 rounded-lg border transition-colors ${
@@ -577,27 +514,33 @@ export default function ClockPage() {
                       }}
                     >
                       <div className="grid grid-cols-1 md:grid-cols-[1.4fr_120px_140px_auto] gap-2 items-center">
-                        <Input
+                        <CommitInput
                           value={task.title}
                           onClick={event => event.stopPropagation()}
-                          onChange={event => handleUpdateCountdownTask(task.id, { title: event.target.value })}
+                          onCommit={value => value.trim() ? handleUpdateCountdownTask(task.id, { title: value.trim() }) : false}
                           disabled={task.completed}
                           className={task.completed ? 'line-through text-muted-foreground' : ''}
                         />
-                        <Input
+                        <CommitInput
                           type="number"
                           min={1}
-                          value={task.durationSeconds}
+                          value={String(task.durationSeconds)}
                           onClick={event => event.stopPropagation()}
-                          onChange={event =>
-                            handleUpdateCountdownTask(task.id, {
-                              durationSeconds: Math.max(1, Math.floor(Number(event.target.value) || 1)),
-                            })
-                          }
+                          onCommit={value => {
+                            const durationSeconds = Number(value);
+                            if (!Number.isSafeInteger(durationSeconds) || durationSeconds <= 0) return false;
+                            // Blur runs before the apply button click; record the value before IPC.
+                            const key = `${state.dataDirectoryPath}:${task.id}`;
+                            durationDraftRef.current.set(key, durationSeconds);
+                            return handleUpdateCountdownTask(task.id, { durationSeconds }).then(accepted => {
+                              if (!accepted && durationDraftRef.current.get(key) === durationSeconds) durationDraftRef.current.delete(key);
+                              return accepted;
+                            });
+                          }}
                           disabled={task.isRunning || task.completed}
                           className="h-8"
                         />
-                        <div className="text-sm font-mono text-foreground">{formatSeconds(task.remainingSeconds)}</div>
+                        <div className="text-sm font-mono text-foreground">{formatSeconds(calcCountdownRemaining(task, nowMs))}</div>
                         <div className="flex items-center gap-1 justify-end">
                           {!task.completed && (
                             <>
@@ -649,21 +592,23 @@ export default function ClockPage() {
                   ))
                 )}
               </div>
+              <ListPagination {...countdownPagination} />
             </Card>
           </TabsContent>
 
           <TabsContent value="records">
             <Card className="p-5 bg-card border-border space-y-3">
               <h3 className="text-sm font-semibold text-foreground">秒表记录</h3>
-              {sortedRecords.length === 0 ? (
+              {remote && <CollectionStatus {...remoteRecords} />}
+              {recordPagination.total === 0 && !remoteRecords.loading ? (
                 <p className="text-xs text-muted-foreground py-4 text-center">暂无秒表记录</p>
               ) : (
-                sortedRecords.map(record => (
+                recordPagination.pageItems.map(record => (
                   <div key={record.id} className="p-3 rounded-lg border border-border/70">
                     <div className="grid grid-cols-1 md:grid-cols-[1.2fr_1fr_1fr_1fr_auto_auto] gap-2 items-center">
-                      <Input
+                      <CommitInput
                         value={record.name}
-                        onChange={event => handleRenameRecord(record.id, event.target.value)}
+                        onCommit={value => handleRenameRecord(record.id, value)}
                         className="h-8"
                       />
                       <span className="text-xs text-muted-foreground">{formatDateTime(record.startedAt)}</span>
@@ -684,6 +629,7 @@ export default function ClockPage() {
                   </div>
                 ))
               )}
+              <ListPagination {...recordPagination} />
             </Card>
           </TabsContent>
         </Tabs>

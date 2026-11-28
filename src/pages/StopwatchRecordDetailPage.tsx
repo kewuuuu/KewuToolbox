@@ -1,7 +1,9 @@
 import { useMemo } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
-import { useAppState } from '@/store/AppContext';
+import { useAppUserState } from '@/store/AppContext';
+import { useCollectionItem } from '@/hooks/useCollection';
+import { CollectionStatus } from '@/components/CollectionStatus';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -108,19 +110,22 @@ function buildTabbedTable(record: StopwatchRecordLike) {
 export default function StopwatchRecordDetailPage() {
   const { recordId } = useParams();
   const navigate = useNavigate();
-  const { state, setStopwatchRecords } = useAppState();
+  const { state, setStopwatchRecords } = useAppUserState();
 
-  const record = useMemo(
+  const localRecord = useMemo(
     () => state.stopwatchRecords.find(item => item.id === recordId),
     [recordId, state.stopwatchRecords],
   );
+  const detail = useCollectionItem('stopwatchRecords', recordId, localRecord);
+  const record = detail.item;
 
   if (!record) {
     return (
       <DashboardLayout pageTitle="秒表记录详情">
         <div className="max-w-4xl mx-auto">
           <Card className="p-6 bg-card border-border text-center space-y-3">
-            <p className="text-sm text-muted-foreground">记录不存在或已被删除。</p>
+            <CollectionStatus {...detail} />
+            {!detail.loading && !detail.error && <p className="text-sm text-muted-foreground">记录不存在或已被删除。</p>}
             <Button variant="outline" onClick={() => navigate('/clock?tab=records')}>返回秒表记录</Button>
           </Card>
         </div>
@@ -130,6 +135,10 @@ export default function StopwatchRecordDetailPage() {
 
   const updateRecord = (patch: Partial<typeof record>) => {
     const now = new Date().toISOString();
+    if (detail.remote) {
+      void detail.save({ ...record, ...patch, updatedAt: now }).catch(() => undefined);
+      return;
+    }
     setStopwatchRecords(
       state.stopwatchRecords.map(item =>
         item.id === record.id
@@ -150,8 +159,11 @@ export default function StopwatchRecordDetailPage() {
         textarea.style.left = '-9999px';
         document.body.appendChild(textarea);
         textarea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textarea);
+        try {
+          if (!document.execCommand('copy')) throw new Error('clipboard_copy_failed');
+        } finally {
+          document.body.removeChild(textarea);
+        }
       }
       toast.success(successText);
     } catch {

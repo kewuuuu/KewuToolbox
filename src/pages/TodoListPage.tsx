@@ -1,5 +1,9 @@
+import { ListPagination } from '@/components/ListPagination';
+import { useListPagination } from '@/hooks/useListPagination';
+import { useCollectionPage } from '@/hooks/useCollection';
+import { CollectionStatus } from '@/components/CollectionStatus';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
-import { useAppState } from '@/store/AppContext';
+import { useAppUserState } from '@/store/AppContext';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -10,10 +14,21 @@ import { TodoTask, TaskType, RepeatMode, TodoScheduledAction } from '@/types';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { normalizeTodoTask, validateTodoTask } from '@/lib/todo';
+import { useEffect, useRef, useState } from 'react';
 
 export default function TodoListPage() {
-  const { state, addTodo, completeTodo, updateUiState } = useAppState();
+  const { state, addTodo, completeTodo, updateUiState } = useAppUserState();
   const navigate = useNavigate();
+  const [creating, setCreating] = useState(false);
+  const creatingRef = useRef(false);
+  const draftIdRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const directoryRef = useRef(state.dataDirectoryPath);
+  directoryRef.current = state.dataDirectoryPath;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const todoUi = state.uiState.todos;
   const updateTodoUi = (partial: Partial<typeof todoUi>) => {
     updateUiState({
@@ -64,7 +79,12 @@ export default function TodoListPage() {
     .filter(t => filter === 'all' || t.taskType === filter)
     .filter(t => !searchQuery || t.title.toLowerCase().includes(searchQuery.toLowerCase()));
 
-  const handleCreate = () => {
+  const localPagination = useListPagination(filtered, `${filter}\0${searchQuery}`);
+  const remotePagination = useCollectionPage('todos', { search: searchQuery, taskType: filter, isArchived: false });
+  const pagination = window.desktopApi?.isElectron ? remotePagination : localPagination;
+
+  const handleCreate = async () => {
+    if (creatingRef.current) return;
     if (!title.trim()) {
       toast.error('创建失败', { description: '标题不能为空' });
       return;
@@ -72,7 +92,7 @@ export default function TodoListPage() {
 
     const now = new Date().toISOString();
     const draft: TodoTask = {
-      id: `todo-${Date.now()}`,
+      id: draftIdRef.current ?? `todo-${crypto.randomUUID()}`,
       title: title.trim(),
       taskType,
       repeatMode: taskType === '重复' ? repeatMode : undefined,
@@ -93,15 +113,21 @@ export default function TodoListPage() {
       updatedAt: now,
     };
 
-    const normalized = normalizeTodoTask(draft);
-    const error = validateTodoTask(normalized);
+    const error = validateTodoTask(draft);
     if (error) {
       toast.error('创建失败', { description: error });
       return;
     }
 
-    addTodo(normalized);
+    draftIdRef.current = draft.id;
+    const savedDirectory = state.dataDirectoryPath;
+    creatingRef.current = true;
+    setCreating(true);
+    try {
+    await addTodo(normalizeTodoTask(draft));
+    draftIdRef.current = null;
     toast.success('待办已创建');
+    if (!mountedRef.current || directoryRef.current !== savedDirectory) return;
     updateTodoUi({
       title: '',
       taskType: '一次性',
@@ -119,11 +145,21 @@ export default function TodoListPage() {
       rSecond: '0',
       showForm: false,
     });
+    } catch (reason) {
+      toast.error('创建失败', { description: reason instanceof Error ? reason.message : '请重试' });
+    } finally {
+      creatingRef.current = false;
+      if (mountedRef.current) setCreating(false);
+    }
   };
 
-  const handleComplete = (id: string) => {
-    completeTodo(id);
-    toast.success('已完成并归档');
+  const handleComplete = async (id: string) => {
+    try {
+      await completeTodo(id);
+      toast.success('已完成并归档');
+    } catch (reason) {
+      toast.error('归档失败', { description: reason instanceof Error ? reason.message : '请重试' });
+    }
   };
 
   const getRecurrenceSummary = (t: TodoTask) => {
@@ -149,9 +185,10 @@ export default function TodoListPage() {
   return (
     <DashboardLayout pageTitle="待办列表">
       <div className="max-w-4xl mx-auto space-y-4">
+        {window.desktopApi?.isElectron && <CollectionStatus {...remotePagination} />}
         {/* Toolbar */}
         <div className="flex items-center gap-3 flex-wrap">
-          <Button size="sm" className="gap-1" onClick={() => setShowForm(!showForm)}>
+          <Button size="sm" className="gap-1" disabled={creating} onClick={() => setShowForm(!showForm)}>
             {showForm ? <ChevronUp className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
             新建待办
           </Button>
@@ -172,6 +209,7 @@ export default function TodoListPage() {
         {/* Create Form */}
         {showForm && (
           <Card className="p-4 bg-card border-border space-y-3">
+            <fieldset disabled={creating} className="space-y-3">
             <Input placeholder="待办标题" value={title} onChange={e => setTitle(e.target.value)} />
             <div className="flex items-center gap-4">
               <div>
@@ -273,13 +311,14 @@ export default function TodoListPage() {
                 </div>
               </div>
             )}
-            <Button onClick={handleCreate} size="sm">创建</Button>
+            <Button onClick={handleCreate} disabled={creating} size="sm">{creating ? '创建中...' : '创建'}</Button>
+            </fieldset>
           </Card>
         )}
 
         {/* Task Cards */}
         <div className="space-y-1.5">
-          {filtered.map(t => (
+          {pagination.pageItems.map(t => (
             <Card key={t.id} className="p-3 bg-card border-border hover:border-primary/30 transition-colors cursor-pointer"
               onClick={() => navigate(`/todos/${t.id}`)}>
               <div className="flex items-center gap-3">
@@ -309,10 +348,11 @@ export default function TodoListPage() {
               </div>
             </Card>
           ))}
-          {filtered.length === 0 && (
+          {pagination.total === 0 && !remotePagination.loading && (
             <p className="text-xs text-muted-foreground text-center py-8">无待办事项</p>
           )}
         </div>
+        <ListPagination {...pagination} />
       </div>
     </DashboardLayout>
   );

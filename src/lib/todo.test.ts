@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeTodoTask, shouldTriggerReminder } from './todo';
+import { getDueReminderOccurrence, getNextReminderOccurrence, isTodoScheduledForDate, normalizeTodoTask, shouldTriggerReminder, validateTodoTask } from './todo';
 import type { TodoTask } from '@/types';
 
 function createTodo(overrides: Partial<TodoTask> = {}): TodoTask {
@@ -40,5 +40,57 @@ describe('todo scheduled action', () => {
     expect(shouldTriggerReminder(task, new Date(2026, 6, 9, 9, 30, 0))).toBe(true);
     expect(shouldTriggerReminder(task, new Date(2026, 6, 9, 9, 30, 5))).toBe(true);
     expect(shouldTriggerReminder(task, new Date(2026, 6, 9, 9, 30, 10))).toBe(false);
+  });
+
+  it('rejects invalid explicit schedule fields before normalization can broaden them', () => {
+    expect(validateTodoTask(createTodo({ reminderMonth: 13 }))).toBeTruthy();
+    expect(validateTodoTask(createTodo({ reminderYear: 0 }))).toBeTruthy();
+    expect(validateTodoTask(createTodo({ reminderHour: 24 }))).toBeTruthy();
+    expect(validateTodoTask(createTodo({ reminderSecond: 1.5 }))).toBeTruthy();
+    expect(validateTodoTask(createTodo({ reminderMonth: 2, reminderDay: 30 }))).toBeTruthy();
+    expect(validateTodoTask(createTodo({ reminderMonth: 2, reminderDay: 29 }))).toBeNull();
+  });
+
+  it('uses calendar days for custom recurrence and rejects invalid origins', () => {
+    const task = createTodo({ taskType: '重复', repeatMode: '自定义', customPattern: '1,1,-1',
+      createdAt: new Date(2026, 2, 7, 12).toISOString() });
+    expect(isTodoScheduledForDate(task, new Date(2026, 2, 7, 23))).toBe(true);
+    expect(isTodoScheduledForDate(task, new Date(2026, 2, 8, 23))).toBe(false);
+    expect(isTodoScheduledForDate(task, new Date(2026, 2, 9, 0))).toBe(true);
+    expect(isTodoScheduledForDate({ ...task, createdAt: 'invalid' }, new Date())).toBe(false);
+  });
+
+  it('rejects custom patterns that overflow exact calendar day arithmetic', () => {
+    const task = createTodo({ taskType: '重复', repeatMode: '自定义', customPattern: '1e100,1,-1' });
+    expect(validateTodoTask(task)).toBeTruthy();
+    expect(validateTodoTask({ ...task, customPattern: '9007199254740991,1,-1' })).toBeTruthy();
+  });
+
+  it('anchors a one-off reminder and consumes it permanently after the first notification', () => {
+    const task = normalizeTodoTask(createTodo({ createdAt: new Date(2026, 10, 28, 10).toISOString(), reminderHour: 9 }));
+    expect(task).toMatchObject({ reminderYear: 2026, reminderMonth: 11, reminderDay: 29 });
+    const due = getDueReminderOccurrence(task, new Date(2026, 10, 29, 9, 35).getTime())!;
+    expect(due.isCatchUp).toBe(true);
+    expect(getDueReminderOccurrence({ ...task, lastReminderStamp: due.stamp }, new Date(2026, 10, 30, 9).getTime())).toBeNull();
+    expect(getNextReminderOccurrence({ ...task, lastReminderStamp: due.stamp }, 0)).toBeNull();
+  });
+
+  it('catches up only the latest repeat reminder within 24 hours and never catches up shutdown', () => {
+    const repeat = createTodo({ taskType: '重复', repeatMode: '每日', reminderHour: 9, reminderMinute: 0 });
+    const now = new Date(2026, 10, 28, 10).getTime();
+    const due = getDueReminderOccurrence(repeat, now)!;
+    expect(due.scheduledAtMs).toBe(new Date(2026, 10, 28, 9).getTime());
+    expect(due.isCatchUp).toBe(true);
+    expect(getDueReminderOccurrence({ ...repeat, lastReminderStamp: due.stamp }, now)).toBeNull();
+    expect(getDueReminderOccurrence({ ...repeat, scheduledAction: 'shutdown' }, now)).toBeNull();
+    expect(getDueReminderOccurrence({ ...repeat, scheduledAction: 'shutdown' }, new Date(2026, 10, 28, 9, 0, 5).getTime())).not.toBeNull();
+  });
+
+  it('indexes distant and custom occurrences without scanning every skipped day', () => {
+    const repeat = createTodo({ taskType: '重复', repeatMode: '自定义', customPattern: '1,100000,-1' });
+    const first = getNextReminderOccurrence(repeat, Date.parse(repeat.createdAt) - 1)!;
+    expect(getNextReminderOccurrence(repeat, first.scheduledAtMs)!.scheduledAtMs).toBeGreaterThan(first.scheduledAtMs + 99999 * 86400000);
+    const yearly = createTodo({ taskType: '重复', repeatMode: '每日', reminderYear: 2035, reminderMonth: 2, reminderDay: 28 });
+    expect(new Date(getNextReminderOccurrence(yearly, Date.parse(repeat.createdAt))!.scheduledAtMs).getFullYear()).toBe(2035);
   });
 });

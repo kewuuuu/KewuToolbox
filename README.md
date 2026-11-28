@@ -2,10 +2,12 @@
 
 本地效率工具，核心目标是“真实记录窗口行为 + 专注管理 + 任务管理 + 本地数据分析”。
 
+2.5.0 已完成数据库分页、后台统计、插件配对及发布更新改造，迁移和验证说明见[建议项实施与验证](./docs/建议项实施与验证-2026-11-28.md)。
+
 技术栈：
 - 前端：React + Vite + TypeScript + Tailwind + shadcn/ui
 - 桌面端：Electron
-- 系统窗口采集：`active-win`
+- 系统窗口采集：`get-windows`
 - 全局键鼠采集：`uiohook-napi`
 - 电源事件采集：Electron `powerMonitor`
 - 统一插件桥接：`plugin-bridge`（官方浏览器插件 + 第三方插件扩展能力）
@@ -46,7 +48,7 @@
 
 #### 1.2 开发模式
 
-1. 准备环境：Node.js 18+（建议 Node 20 LTS）。
+1. 准备环境：Node.js 24.15+ LTS（CI 使用最新 Node 24），以及 Rust stable。Windows 还需要 Visual Studio Build Tools 的“使用 C++ 的桌面开发”和 Windows SDK，用于原生模块编译。
 2. 在项目根目录安装依赖：
 
 ```bash
@@ -120,7 +122,7 @@ npm run dev
 1. 进入“计算器 > 算数计算机”。
 2. 输入表达式后实时返回结果，或返回 `NaN` / “除数不能为零” / “式子不合法”。
 3. 支持 `+ - * / % ^`、括号、`log/ln/lg/sqrt/abs`、常量 `pi/e`。
-4. 输入一元方程（含 `=`，未知数为 `x`）时会自动求解并返回解集或无解。
+4. 输入一元方程（含 `=`，未知数为 `x`）时，64次以内实多项式会隔离实根并识别重根；其他方程按可调范围近似搜索，结果不承诺完整解集。
 
 #### 4.5 剪贴板
 
@@ -154,7 +156,7 @@ npm run dev
 2. 点击“GitHub 仓库首页”可打开项目主页。
 3. 点击“检查更新”会读取 GitHub Releases 最新正式版本。
 4. 如果发现新版本且 Release 中包含便携版 exe 和对应 `.sha256`，可以点击“开始更新”。
-5. 开始更新后，主程序会先下载新版 exe 和 `.sha256` 并显示进度；校验通过后再生成/调用 `KewuToolboxUpdater.ps1` 与 `KewuToolboxUpdater.cmd`，由更新脚本关闭主程序、替换 exe 并重启。
+5. 开始更新后，主程序会先下载新版 exe 和 `.sha256` 并显示进度；校验和数据保存通过后再生成/调用 `KewuToolboxUpdater.ps1` 与 `KewuToolboxUpdater.cmd`。主程序退出后，更新脚本替换 exe 并重启；主程序未正常退出时会中止更新。
 
 ---
 
@@ -187,6 +189,8 @@ npm run build:mac:portable
 # 一键交付构建（按当前系统打包便携版 + 插件压缩包 + sha256）
 npm run build:deliver
 ```
+
+该 npm 命令使用 Windows PowerShell。macOS 需先安装 PowerShell，再运行 `pwsh -File ./build-deliver.ps1`；也可直接运行 `npm run build:mac:portable`。
 
 Windows 桌面版包含一个 Rust 原生剪贴板监听组件。`npm run dev`、`npm run start`、Windows 打包和交付构建会自动编译它；如需单独编译，可执行：
 
@@ -243,7 +247,7 @@ npm run build:deliver
 1. 清空 `release`（避免上次残留）。
 2. 构建前端 `dist`。
 3. 按当前系统构建便携包：
-   - Windows 主机：构建 `portable.exe`
+   - Windows 主机：构建 `portable.exe` 和 NSIS `setup.exe`
    - macOS 主机：构建 `mac-portable.zip`
    - Windows 交付构建会跳过 `winCodeSign` 资源编辑步骤，避免普通权限环境下解压符号链接失败。
 4. 复制便携包 + 插件目录到 `release/deliver/`，并生成 `browser-extension.zip` 与 `vscode-extension.zip`。
@@ -253,6 +257,8 @@ npm run build:deliver
 最终只保留：
 - `release/deliver/KewuToolbox-<version>-portable.exe`（Windows 构建时）
 - `release/deliver/KewuToolbox-<version>-portable.exe.sha256`（Windows 构建时）
+- `release/deliver/KewuToolbox-<version>-setup.exe`（Windows 构建时）
+- `release/deliver/KewuToolbox-<version>-setup.exe.sha256`（Windows 构建时）
 - `release/deliver/KewuToolbox-<version>-mac-portable.zip`（macOS 构建时）
 - `release/deliver/KewuToolbox-<version>-mac-portable.zip.sha256`（macOS 构建时）
 - `release/deliver/browser-extension/`
@@ -270,13 +276,13 @@ npm run build:deliver
 - 工作流会优先读取 `docs/release-notes/v<version>.md` 作为 GitHub Release 说明，例如 `docs/release-notes/v1.0.5.md`。
 - 如果对应版本说明文件不存在，会继续尝试读取 `docs/release-notes/<version>.md` 或根目录 `RELEASE_NOTES.md`。
 - 如果说明文件中没有 `Full Changelog:`，工作流会自动追加上一版本到当前版本的对比链接。
-- 如果同版本 Release 已存在，会移动同名 tag、更新 Release 标题和说明、删除旧资产并上传新资产。
+- 正式版本及其 tag/资产不可变。同版本 tag 已存在时只做 CI 检查，不覆盖发布；发布前必须递增 `package.json` 版本号。所有资产先上传到草稿，完整成功后才对外发布。
 - 如果同版本 Release 不存在，会创建新的 GitHub Release。
 - 自动更新至少需要 Release 中包含：
   - `KewuToolbox-<version>-portable.exe`
   - `KewuToolbox-<version>-portable.exe.sha256`
 
-说明：同版本覆盖发布便于测试，但正式发布更建议每次递增版本号，否则用户和下载缓存可能难以区分构建批次。
+测试版本请使用独立版本号（例如 `2.5.0-rc.1`）；手动触发可勾选 prerelease，该版本不会成为 latest 正式版。草稿上传失败时保留草稿以便检查，不替换任何已有公开资产。
 
 ### 6. 数据文件与路径机制
 

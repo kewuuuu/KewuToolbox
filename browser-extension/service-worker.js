@@ -3,29 +3,64 @@ const HEARTBEAT_ALARM = 'mindful_bridge_heartbeat';
 const HEARTBEAT_MINUTES = 0.5;
 const PLUGIN_ID = 'official-browser-bridge';
 const PLUGIN_NAME = 'Kewu 浏览器桥接插件';
-const PROTOCOL_VERSION = '1.0';
+const PROTOCOL_VERSION = '1.1';
 const PLUGIN_COMPATIBILITY = [
+  {
+    pluginVersion: '1.1.0', compatibleKewuToolboxVersions: '>=2.5.0 <3.0.0',
+    protocolVersion: PROTOCOL_VERSION,
+    notes: 'Requires desktop pairing, loopback endpoint and token authentication.',
+  },
   {
     pluginVersion: '1.0.4',
     compatibleKewuToolboxVersions: '>=1.0.2 <2.0.0',
-    protocolVersion: PROTOCOL_VERSION,
+    protocolVersion: '1.0',
     notes: 'Same bridge behavior as 1.0.3. Repacked with KewuToolbox v1.0.4 release assets only.',
   },
   {
     pluginVersion: '1.0.3',
     compatibleKewuToolboxVersions: '>=1.0.2 <2.0.0',
-    protocolVersion: PROTOCOL_VERSION,
+    protocolVersion: '1.0',
     notes: 'Compatible with the unified plugin bridge and rule matching protocol.',
   },
   {
     pluginVersion: '1.0.2',
     compatibleKewuToolboxVersions: '>=1.0.2 <2.0.0',
-    protocolVersion: PROTOCOL_VERSION,
+    protocolVersion: '1.0',
     notes: 'Compatible with whitelist/blacklist matching and focusedClassificationKeys.',
   },
 ];
 
 let pushQueued = false;
+let pushRunning = false;
+let pushPending = false;
+let installationIdPromise;
+
+async function getBridgeRequestOptions() {
+  const config = await chrome.storage.local.get(['kewuBridgeToken', 'kewuBridgeEndpoint']);
+  if (!/^[a-f0-9]{64}$/i.test(config.kewuBridgeToken || '')) throw new Error('pairing_required');
+  const endpoint = new URL(config.kewuBridgeEndpoint || BRIDGE_ENDPOINT);
+  if (endpoint.protocol !== 'http:' || !['127.0.0.1','localhost'].includes(endpoint.hostname) || endpoint.pathname !== '/plugin-bridge') throw new Error('invalid_bridge_endpoint');
+  return {endpoint:endpoint.toString(), headers:{'Content-Type':'application/json', Authorization:`Bearer ${config.kewuBridgeToken}`}};
+}
+
+function getInstallationId() {
+  if (!installationIdPromise) {
+    installationIdPromise = (async () => {
+      const key = 'kewuBridgeInstallationId';
+      const stored = await chrome.storage.local.get(key);
+      if (typeof stored[key] === 'string' && stored[key]) {
+        return stored[key];
+      }
+      const id = crypto.randomUUID();
+      await chrome.storage.local.set({ [key]: id });
+      return id;
+    })().catch(error => {
+      installationIdPromise = undefined;
+      throw error;
+    });
+  }
+  return installationIdPromise;
+}
 
 function detectBrowser() {
   const ua = navigator.userAgent || '';
@@ -62,12 +97,13 @@ function browserIdToProcessName(browserId) {
   }
 }
 
-function getPluginMeta() {
+async function getPluginMeta() {
   const manifest = chrome.runtime.getManifest();
   return {
-    id: PLUGIN_ID,
+    id: `${PLUGIN_ID}-${detectBrowser()}-${await getInstallationId()}`,
     name: PLUGIN_NAME,
     version: manifest.version,
+    minAppVersion: '2.5.0',
     homepageUrl: manifest.homepage_url || undefined,
     isOfficial: true,
     compatibility: PLUGIN_COMPATIBILITY,
@@ -121,9 +157,10 @@ function normalizeWebUrlFromUrl(url) {
 async function collectSnapshot() {
   const browserId = detectBrowser();
   const processName = browserIdToProcessName(browserId);
-  const [allTabs, activeTabs] = await Promise.all([
+  const [allTabs, activeTabs, lastFocusedWindow] = await Promise.all([
     chrome.tabs.query({}),
     chrome.tabs.query({ active: true, lastFocusedWindow: true }),
+    chrome.windows.getLastFocused(),
   ]);
 
   const tabItems = [];
@@ -144,7 +181,9 @@ async function collectSnapshot() {
     });
   }
 
-  const activeUrl = normalizeWebUrlFromUrl(activeTabs[0]?.url);
+  const activeUrl = lastFocusedWindow?.focused
+    ? normalizeWebUrlFromUrl(activeTabs[0]?.url)
+    : null;
   const ruleMatchMap = await requestRuleMatches(
     tabItems.map(item => ({
       candidateKey: item.normalizedUrl,
@@ -219,7 +258,7 @@ async function collectSnapshot() {
   return {
     protocolVersion: PROTOCOL_VERSION,
     source: 'browser-extension',
-    plugin: getPluginMeta(),
+    plugin: await getPluginMeta(),
     snapshot: {
       records: [...recordMap.values()],
       focusedClassificationKey: uniqueFocusedClassificationKeys[0] || null,
@@ -237,14 +276,16 @@ async function requestRuleMatches(candidates) {
     return new Map();
   }
   try {
-    const response = await fetch(BRIDGE_ENDPOINT, {
+    const bridge = await getBridgeRequestOptions();
+    const response = await fetch(bridge.endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: bridge.headers,
+      signal: AbortSignal.timeout(5000),
       body: JSON.stringify({
         protocolVersion: PROTOCOL_VERSION,
         source: 'browser-extension',
         requestType: 'match-rules',
-        plugin: getPluginMeta(),
+        plugin: await getPluginMeta(),
         candidates,
       }),
     });
@@ -272,12 +313,30 @@ async function requestRuleMatches(candidates) {
 }
 
 async function pushSnapshot() {
-  const payload = await collectSnapshot();
-  await fetch(BRIDGE_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  if (pushRunning) {
+    pushPending = true;
+    return;
+  }
+  pushRunning = true;
+  try {
+    do {
+      pushPending = false;
+      const payload = await collectSnapshot();
+      const bridge = await getBridgeRequestOptions();
+      const response = await fetch(bridge.endpoint, {
+        method: 'POST',
+        headers: bridge.headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) throw new Error(`bridge_http_${response.status}`);
+    } while (pushPending);
+  } finally {
+    pushRunning = false;
+    if (pushPending) {
+      queuePush();
+    }
+  }
 }
 
 function queuePush() {
@@ -319,7 +378,7 @@ chrome.tabs.onCreated.addListener(() => queuePush());
 chrome.tabs.onAttached.addListener(() => queuePush());
 chrome.tabs.onDetached.addListener(() => queuePush());
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
-  if (changeInfo.url || changeInfo.status === 'complete') {
+  if (changeInfo.url || changeInfo.title || changeInfo.status === 'complete') {
     queuePush();
   }
 });

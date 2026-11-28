@@ -47,6 +47,7 @@ mod windows_listener {
         time: u32,
         pt_x: i32,
         pt_y: i32,
+        l_private: u32,
     }
 
     #[link(name = "user32")]
@@ -71,10 +72,14 @@ mod windows_listener {
         fn DestroyWindow(hwnd: Hwnd) -> Bool;
         fn DispatchMessageW(msg: *const Msg) -> Lresult;
         fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: Uint, max: Uint) -> Bool;
-        fn GetModuleHandleW(module_name: Lpcwstr) -> Hinstance;
         fn PostQuitMessage(exit_code: i32);
         fn RegisterClassW(class: *const WndClassW) -> u16;
         fn TranslateMessage(msg: *const Msg) -> Bool;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(module_name: Lpcwstr) -> Hinstance;
     }
 
     fn to_wide(value: &str) -> Vec<u16> {
@@ -169,16 +174,24 @@ mod windows_listener {
                 time: 0,
                 pt_x: 0,
                 pt_y: 0,
+                l_private: 0,
             };
 
-            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            let exit_code = loop {
+                let result = GetMessageW(&mut msg, null_mut(), 0, 0);
+                if result <= 0 {
+                    if result < 0 {
+                        emit_json_line("{\"event\":\"error\",\"message\":\"message-loop-failed\"}");
+                    }
+                    break if result < 0 { 5 } else { 0 };
+                }
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
-            }
+            };
 
             let _ = RemoveClipboardFormatListener(hwnd);
             let _ = DestroyWindow(hwnd);
-            0
+            exit_code
         }
     }
 }

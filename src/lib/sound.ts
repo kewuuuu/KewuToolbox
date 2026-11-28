@@ -12,10 +12,10 @@ function toPlayableAudioSource(inputPath: string) {
   }
   if (/^[a-zA-Z]:[\\/]/.test(trimmed)) {
     const normalized = trimmed.replace(/\\/g, '/');
-    return `file:///${encodeURI(normalized)}`;
+    return `file:///${normalized.slice(0, 2)}${normalized.slice(2).split('/').map(encodeURIComponent).join('/')}`;
   }
   if (trimmed.startsWith('/')) {
-    return `file://${encodeURI(trimmed)}`;
+    return `file://${trimmed.split('/').map(encodeURIComponent).join('/')}`;
   }
   return trimmed;
 }
@@ -72,23 +72,29 @@ export async function playSoundFile(filePath: string, volumeMultiplier = 1) {
   }
 
   const context = new AudioCtx();
-  const audio = new Audio(source);
-  audio.preload = 'auto';
-  audio.currentTime = 0;
-
-  const mediaNode = context.createMediaElementSource(audio);
-  const gainNode = context.createGain();
-  gainNode.gain.value = toFinite(volumeMultiplier, 1);
-  mediaNode.connect(gainNode);
-  gainNode.connect(context.destination);
-
+  let disposed = false;
   const cleanup = () => {
-    window.setTimeout(() => void context.close(), 120);
+    if (disposed) return;
+    disposed = true;
+    void context.close().catch(() => undefined);
   };
-  audio.onended = cleanup;
-  audio.onerror = cleanup;
-
-  await audio.play();
+  try {
+    const audio = new Audio(source);
+    audio.preload = 'auto';
+    audio.currentTime = 0;
+    const mediaNode = context.createMediaElementSource(audio);
+    const gainNode = context.createGain();
+    gainNode.gain.value = Math.max(0, toFinite(volumeMultiplier, 1));
+    mediaNode.connect(gainNode);
+    gainNode.connect(context.destination);
+    audio.onended = cleanup;
+    audio.onerror = cleanup;
+    if (context.state === 'suspended') await context.resume();
+    await audio.play();
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
 }
 
 export type SoundLoudnessAnalysis = {

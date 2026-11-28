@@ -1,3 +1,8 @@
+import { ListPagination } from '@/components/ListPagination';
+import { useListPagination } from '@/hooks/useListPagination';
+import { useCollectionPage } from '@/hooks/useCollection';
+import { CollectionStatus } from '@/components/CollectionStatus';
+import { CollectionTextEditor } from '@/components/CollectionTextEditor';
 import { useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, ChevronDown, ChevronUp } from 'lucide-react';
@@ -5,7 +10,7 @@ import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Textarea } from '@/components/ui/textarea';
-import { useAppState } from '@/store/AppContext';
+import { useAppUserState } from '@/store/AppContext';
 import { TodoArchiveRecord } from '@/types';
 
 function buildLegacyArchiveRecord(task: {
@@ -37,11 +42,11 @@ function formatTaskSnapshot(snapshotJson: string) {
 
 export default function ArchiveDetailPage() {
   const { taskId } = useParams<{ taskId: string }>();
-  const { state, updateArchiveInsight } = useAppState();
+  const { state, updateArchiveInsight } = useAppUserState();
   const navigate = useNavigate();
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  const records = useMemo(() => {
+  const localRecords = useMemo(() => {
     const matched = state.archives.filter(record => record.taskId === taskId);
     if (matched.length > 0) {
       return matched.sort((a, b) => new Date(b.completedAt).getTime() - new Date(a.completedAt).getTime());
@@ -55,11 +60,17 @@ export default function ArchiveDetailPage() {
     return [];
   }, [state.archives, state.todos, taskId]);
 
+  const localPagination = useListPagination(localRecords, taskId);
+  const remotePagination = useCollectionPage('archives', { taskId, sort: 'completedAt', direction: 'desc' });
+  const pagination = window.desktopApi?.isElectron ? remotePagination : localPagination;
+  const records = pagination.pageItems;
+
   const title = records[0]?.title || '未知任务';
 
   return (
     <DashboardLayout pageTitle="归档详情">
       <div className="max-w-4xl mx-auto">
+        {window.desktopApi?.isElectron && <CollectionStatus {...remotePagination} />}
         <Button variant="ghost" size="sm" className="mb-3 gap-1" onClick={() => navigate('/archives')}>
           <ArrowLeft className="w-3.5 h-3.5" />
           返回列表
@@ -70,14 +81,14 @@ export default function ArchiveDetailPage() {
           <p className="text-xs text-muted-foreground mt-1">可展开查看每次完成时保存的任务快照。</p>
         </div>
 
-        {records.length === 0 ? (
+        {pagination.total === 0 && !remotePagination.loading ? (
           <Card className="p-8 bg-card border-border text-center">
             <p className="text-sm font-medium text-foreground">没有找到归档记录</p>
             <p className="text-xs text-muted-foreground mt-2">该任务可能已被删除，或当前数据文件中没有对应归档。</p>
           </Card>
         ) : (
           <div className="space-y-2">
-            {records.map(record => (
+            {pagination.pageItems.map(record => (
               <Card key={record.id} className="bg-card border-border">
                 <div className="p-4">
                   <div className="flex items-center justify-between gap-3">
@@ -106,12 +117,8 @@ export default function ArchiveDetailPage() {
                       <p className="text-xs font-medium text-muted-foreground">心得记录</p>
                       <p className="text-[11px] text-muted-foreground">输入后自动保存</p>
                     </div>
-                    <Textarea
-                      value={record.insightSnapshot || ''}
-                      onChange={event => updateArchiveInsight(record.id, record.taskId, event.target.value)}
-                      className="min-h-[120px] resize-y text-sm leading-6"
-                      placeholder="本次没有填写心得，可以在这里补充或修改。"
-                    />
+                    <CollectionTextEditor id={record.id} value={record.insightSnapshot || ''}
+                      onSave={value => updateArchiveInsight(record.id, record.taskId, value)} />
                   </div>
 
                   {expandedId === record.id && (
@@ -127,6 +134,7 @@ export default function ArchiveDetailPage() {
             ))}
           </div>
         )}
+        <ListPagination {...pagination} />
       </div>
     </DashboardLayout>
   );

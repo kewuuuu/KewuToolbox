@@ -2,7 +2,7 @@
   "name": "kewu-toolbox-vscode-bridge",
   "displayName": "KewuToolbox VSCode Bridge",
   "description": "将 VSCode 工作区按统一插件协议同步到 KewuToolbox。",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "publisher": "kewuuuu",
   "engines": {
     "vscode": "^1.85.0"
@@ -12,15 +12,34 @@
   ],
   "activationEvents": [
     "onStartupFinished",
-    "onCommand:kewuToolboxVscodeBridge.forceSync"
+    "onCommand:kewuToolboxVscodeBridge.forceSync",
+    "onCommand:kewuToolboxVscodeBridge.pair"
   ],
   "main": "./extension.js",
+  "extensionKind": [
+    "ui"
+  ],
   "contributes": {
     "commands": [
+      {
+        "command": "kewuToolboxVscodeBridge.pair",
+        "title": "KewuToolbox: 配对桌面端"
+      },
       {
         "command": "kewuToolboxVscodeBridge.forceSync",
         "title": "KewuToolbox: 立即同步工作区"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "KewuToolbox",
+      "properties": {
+        "kewuToolbox.bridgeEndpoint": {
+          "type": "string",
+          "default": "http://127.0.0.1:17321/plugin-bridge",
+          "scope": "application",
+          "description": "桌面端设置显示的本机桥接地址。密钥通过配对命令保存在 VS Code SecretStorage。"
+        }
+      }
+    }
   }
 }
