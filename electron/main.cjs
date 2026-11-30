@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, powerMonitor, Notification, Tray, Menu, shell, net, clipboard, nativeImage } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, powerMonitor, Notification, Tray, Menu, shell, net, clipboard, nativeImage, ClipboardItem } = require('electron');
 const childProcess = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -10,6 +10,10 @@ const {mergeRowsById,formatSecondsForRenderer} = require('./report-model.cjs').h
 const { createDirectoryLockManager } = require('./directory-instance-lock.cjs');
 const { readPairing, savePreferredPort, authorizeBridgeRequest } = require('./plugin-pairing.cjs');
 const {isInstalledDirectory,getInstalledPaths,needsInstalledMigration,migrateInstalledData} = require('./installed-data.cjs');
+const { createClipboardAdapter } = require('./clipboard-adapter.cjs');
+const clipboardAdapter = createClipboardAdapter({ clipboard, nativeImage, ClipboardItem });
+const { createBrowserPluginControl, isBrowserPlugin, BROWSER_CONTROL_VERSION } = require('./browser-plugin-control.cjs');
+const { prepareBrowserExtension, openBrowserExtensionSettings } = require('./browser-extension-install.cjs');
 const {
   SQLITE_FILE_NAME,
   createSqliteStateStore,
@@ -137,6 +141,11 @@ let currentClipboardSnapshot = null;
 let clipboardListenerProcess = null;
 let clipboardListenerStdoutBuffer = '';
 let isStoppingClipboardMonitoring = false;
+let clipboardOperationQueue = Promise.resolve();
+let clipboardGeneration = 0;
+let clipboardOperationsClosed = false;
+let clipboardCapturePending = null;
+let clipboardCaptureRequested = false;
 let activeWinApi = null;
 let inputHookApi = null;
 let inputHookStarted = false;
@@ -150,6 +159,9 @@ const directoryLockManager = createDirectoryLockManager();
 let browserBridgePort = BROWSER_BRIDGE_PORT;
 let pluginPairingCache = null;
 let pluginPairingDirectory = null;
+let browserPluginControl = null;
+let browserPluginControlDirectory = null;
+const browserPluginLastSeen = new Map();
 let resolvedDataDirPath = null;
 let preferredDataDirPath = null;
 let appTray = null;
@@ -161,6 +173,8 @@ let startupDataPathError = null;
 /** @type {import('../src/types').AppState} */
 let appState = createEmptyState();
 let consoleCaptureInstalled = false;
+let consoleCaptureInProgress = false;
+let rendererSendInProgress = false;
 
 const monitorCursor = {
   lastTickAtMs: null,
@@ -606,11 +620,18 @@ function setupConsoleCapture() {
   for (const level of levels) {
     const original = console[level].bind(console);
     console[level] = (...args) => {
-      original(...args);
-      const joined = args.map(arg => formatConsoleArg(arg)).join(' ');
-      const normalizedLevel = level === 'error' || level === 'warn' ? level : 'info';
-      addDiagnosticLog(normalizedLevel, joined.slice(0, 5000));
-      emitState();
+      if (consoleCaptureInProgress) return;
+      consoleCaptureInProgress = true;
+      try {
+        original(...args);
+        const joined = args.map(arg => formatConsoleArg(arg)).join(' ');
+        const normalizedLevel = level === 'error' || level === 'warn' ? level : 'info';
+        addDiagnosticLog(normalizedLevel, joined.slice(0, 5000));
+        // Normal state broadcasts deliver these entries. Sending from a console
+        // callback re-enters this callback when Electron reports a disposed frame.
+      } catch {
+        // Logging must not turn a renderer/stream failure into an application crash.
+      } finally { consoleCaptureInProgress = false; }
     };
   }
 }
@@ -2476,6 +2497,9 @@ function loadPersistedState() {
 }
 
 function applyStatePath(newPath) {
+  browserPluginControl = null;
+  browserPluginControlDirectory = null;
+  browserPluginLastSeen.clear();
   reportingClient?.close();
   reportingClient = null;
   if (candidateStateStore && sameDataDirectory(candidateStateStore.dataDirPath,newPath)) {
@@ -2638,6 +2662,7 @@ async function rebuildAnalyticsDailyCache() {
 }
 
 function resetRuntimeTrackingState() {
+  invalidateClipboardOperations();
   monitorGeneration += 1;
   monitorCursor.lastTickAtMs = null;
   monitorCursor.carryMs = 0;
@@ -2816,10 +2841,7 @@ function assertCollectionDirectory(payload = {}) {
 }
 
 function notifyCollectionChanged(collections) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    try { mainWindow.webContents.send('collections:changed', {collections}); }
-    catch (error) { addDiagnosticLog('warn','Collection notification failed',error.message); }
-  }
+  safeSendToRenderer('collections:changed', {collections});
 }
 
 const successfulCollectionMutations = new Map();
@@ -2898,11 +2920,22 @@ function getScheduledWorkForRenderer(payload = {}) {
   return {ok:true, ...result};
 }
 
+function safeSendToRenderer(channel, ...args) {
+  if (rendererSendInProgress || !mainWindow || mainWindow.isDestroyed()) return false;
+  try {
+    const target = mainWindow.webContents;
+    if (!target || target.isDestroyed?.() || target.mainFrame?.detached) return false;
+    rendererSendInProgress = true;
+    target.send(channel, ...args);
+    return true;
+  } catch {
+    // Frames may disappear between the checks and send (navigation/crash/close).
+    return false;
+  } finally { rendererSendInProgress = false; }
+}
+
 function emitState(meta) {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    return;
-  }
-  mainWindow.webContents.send('monitor:state', getRendererStateSnapshot(), meta);
+  return safeSendToRenderer('monitor:state', getRendererStateSnapshot(), meta);
 }
 
 function normalizeProcessName(ownerPath, ownerName) {
@@ -4240,6 +4273,7 @@ function parsePluginBridgePayload(rawPayload) {
       typeof rawPayload.source === 'string' && rawPayload.source.trim()
         ? rawPayload.source.trim()
         : undefined,
+    controlRevision: Number.isSafeInteger(rawPayload.controlRevision) ? rawPayload.controlRevision : undefined,
     isOfficial: Boolean(rawPlugin.isOfficial),
     records: normalizedRecords,
     suppressRules: normalizePluginSuppressRules(snapshot.suppressRules),
@@ -4341,6 +4375,10 @@ function getActivePluginSnapshots(nowMs = Date.now()) {
       pluginBridgeState.byPlugin.delete(pluginId);
       continue;
     }
+    if (isBrowserPlugin(snapshot) && !getBrowserPluginControl().validateSnapshot(pluginId, snapshot.controlRevision).ok) {
+      pluginBridgeState.byPlugin.delete(pluginId);
+      continue;
+    }
     activeSnapshots.push(snapshot);
   }
   return activeSnapshots;
@@ -4423,12 +4461,93 @@ function getPluginPairing(rotate = false) {
   return {...pluginPairingCache, endpoint:`http://127.0.0.1:${browserBridgePort}${PLUGIN_BRIDGE_ROUTE}`};
 }
 
+function getBrowserPluginControl() {
+  const directory = getStatePath();
+  if (!browserPluginControl || !browserPluginControlDirectory || !sameDataDirectory(browserPluginControlDirectory, directory)) {
+    browserPluginControl = createBrowserPluginControl(directory);
+    browserPluginControlDirectory = directory;
+    browserPluginLastSeen.clear();
+  }
+  return browserPluginControl;
+}
+
+function browserPluginWithConnection(record) {
+  const lastSeenMs = Math.max(Date.parse(record.lastSeenAt) || 0, browserPluginLastSeen.get(record.pluginId) || 0);
+  return { ...record, lastSeenAt: lastSeenMs ? new Date(lastSeenMs).toISOString() : record.lastSeenAt,
+    online: lastSeenMs > 0 && Date.now() - lastSeenMs <= BROWSER_BRIDGE_STALE_MS };
+}
+
+function discardBrowserPluginRuntime(pluginId, browserId) {
+  const snapshot = pluginBridgeState.byPlugin.get(pluginId);
+  pluginBridgeState.byPlugin.delete(pluginId);
+  const browser = normalizeBrowserId(browserId);
+  if (browser) browserBridgeState.byBrowser.delete(browser);
+  const remainingKeys = new Set([...pluginBridgeState.byPlugin.values()].flatMap(item => (item.records || []).map(record => record.classificationKey)));
+  const removedKeys = new Set((snapshot?.records || []).filter(record => record.objectType === 'BrowserTab' && !remainingKeys.has(record.classificationKey))
+    .map(record => record.classificationKey));
+  const nowIso = new Date().toISOString();
+  for (const key of removedKeys) {
+    const pending = pendingWindowRuntime.get(key);
+    if (pending) finalizeProcessTimeline(pending, nowIso);
+    pendingWindowRuntime.delete(key);
+    recentlyClosedWindowRuntime.delete(key);
+  }
+  appState.currentProcessKeys = (appState.currentProcessKeys || []).filter(key => !removedKeys.has(key));
+  appState.currentProcessRuntimeStats = (appState.currentProcessRuntimeStats || []).filter(item => !removedKeys.has(item.classificationKey));
+  if (removedKeys.has(appState.currentFocusedWindow?.classificationKey)) {
+    appState.currentFocusedWindow = null;
+    monitorCursor.activeSessionId = null;
+    monitorCursor.activeClassificationKey = null;
+    monitorCursor.lastObservedFocusKey = null;
+    monitorCursor.focusContinuityId = null;
+    inputHookRuntime.lastMousePoint = null;
+  }
+  // An already awaited native-window read must not restore the removed snapshot.
+  monitorGeneration += 1;
+  monitorCursor.lastTickAtMs = Date.now();
+  monitorCursor.carryMs = 0;
+  syncPluginConnectionsToState();
+}
+
+function getBrowserPluginsForRenderer(payload = {}) {
+  try {
+    assertCollectionDirectory(payload);
+    return { ok: true, plugins: getBrowserPluginControl().list().map(browserPluginWithConnection) };
+  } catch (error) { return { ok: false, error: error.code || 'browser_plugins_unavailable', detail: error.message }; }
+}
+
+function setBrowserPluginEnabledForRenderer(payload = {}) {
+  try {
+    assertCollectionDirectory(payload);
+    const plugin = getBrowserPluginControl().setEnabled(payload.pluginId, payload.enabled);
+    if (!plugin.enabled) discardBrowserPluginRuntime(plugin.pluginId, plugin.browserId);
+    scheduleSave();
+    emitState();
+    return { ok: true, plugin: browserPluginWithConnection(plugin) };
+  } catch (error) { return { ok: false, error: error.code || 'browser_plugin_update_failed', detail: error.message }; }
+}
+
+function prepareBrowserExtensionForRenderer() {
+  try {
+    const sourceDirectory = app.isPackaged ? path.join(process.resourcesPath, 'plugins', 'browser-extension')
+      : path.join(__dirname, '..', 'browser-extension');
+    const dataDirectory = app.isPackaged ? getPackagedDataDir() : app.getPath('userData');
+    return { ok: true, ...prepareBrowserExtension({ sourceDirectory, dataDirectory }) };
+  } catch (error) { return { ok: false, error: error.code || 'browser_extension_prepare_failed', detail: error.message }; }
+}
+
+async function openBrowserExtensionSettingsForRenderer(payload = {}) {
+  try { return { ok: true, ...await openBrowserExtensionSettings(payload.browserId) }; }
+  catch (error) { return { ok: false, error: error.code || 'browser_launch_failed', detail: error.message }; }
+}
+
 function startBrowserBridgeServer() {
   if (browserBridgeServer) {
     return;
   }
 
   browserBridgeServer = http.createServer((req, res) => {
+    const requestDirectory = getStatePath();
     let authorization;
     try { authorization = authorizeBridgeRequest(req, getPluginPairing(), browserBridgePort); }
     catch { return sendJson(res,503,{ok:false,error:'pairing_unavailable'}); }
@@ -4458,8 +4577,10 @@ function startBrowserBridgeServer() {
 
     req.on('end', () => {
       try {
+        if (!sameDataDirectory(requestDirectory, getStatePath())) return sendJson(res,409,{ok:false,error:'database_changed'});
         const currentAuthorization = authorizeBridgeRequest(req,getPluginPairing(),browserBridgePort);
         if (!currentAuthorization.ok) return sendJson(res,currentAuthorization.status,{ok:false,error:currentAuthorization.error});
+        authorization = currentAuthorization;
       } catch { return sendJson(res,503,{ok:false,error:'pairing_unavailable'}); }
       let parsed = null;
       try {
@@ -4469,22 +4590,25 @@ function startBrowserBridgeServer() {
       }
 
       if (req.url === BROWSER_BRIDGE_ROUTE) {
+        return sendJson(res, 409, { ok: false, error: 'browser_control_required' });
+      }
+
+      const browserRequest = isBrowserPlugin(parsed) || Boolean(authorization.origin);
+      if (parsed?.requestType === 'browser-control') {
+        if (!browserRequest) return sendJson(res,400,{ok:false,error:'browser_plugin_required'});
         if (!authorization.permissions.includes('snapshot:write')) return sendJson(res,403,{ok:false,error:'permission_denied'});
-        const normalized = parseBrowserBridgePayload(parsed);
-        if (!normalized) {
-          return sendJson(res, 400, { ok: false, error: 'invalid_payload' });
-        }
-
-        browserBridgeState.byBrowser.set(normalized.browserId, {
-          activeDomain: normalized.activeDomain,
-          activeUrl: normalized.activeUrl,
-          openDomains: normalized.openDomains,
-          openUrls: normalized.openUrls,
-          updatedAtMs: normalized.updatedAtMs,
-          updatedAtIso: normalized.updatedAtIso,
-        });
-
-        return sendJson(res, 200, { ok: true });
+        try {
+          const plugin = getBrowserPluginControl().heartbeat(parsed.plugin);
+          browserPluginLastSeen.set(plugin.pluginId, Date.now());
+          return sendJson(res,200,{ok:true,requestType:'browser-control',control:{version:BROWSER_CONTROL_VERSION,enabled:plugin.enabled,revision:plugin.revision}});
+        } catch (error) { return sendJson(res,503,{ok:false,error:error.code || 'browser_control_unavailable'}); }
+      }
+      if (browserRequest) {
+        try {
+          const pluginId = parsed?.plugin?.id;
+          const validation = getBrowserPluginControl().validateSnapshot(pluginId, parsed?.controlRevision);
+          if (!validation.ok) return sendJson(res,validation.status || 409,{ok:false,error:validation.error});
+        } catch (error) { return sendJson(res,503,{ok:false,error:error.code || 'browser_control_unavailable'}); }
       }
 
       if (parsed && parsed.requestType === 'match-rules') {
@@ -5459,9 +5583,7 @@ function emitUpdateProgress(progress) {
     ...progress,
     updatedAt: new Date().toISOString(),
   };
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('app:update-progress', payload);
-  }
+  safeSendToRenderer('app:update-progress', payload);
 }
 
 function parseSha256Content(content) {
@@ -5621,7 +5743,16 @@ $backupPath = $null
 
 function Write-UpdateLog([string]$Message) {
   $line = "[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
-  Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
+  try {
+    if ([System.IO.File]::Exists($logPath) -and [System.IO.FileInfo]::new($logPath).Length -gt (5 * 1024 * 1024)) {
+      $rotatedPath = $logPath + '.1'
+      if ([System.IO.File]::Exists($rotatedPath)) { [System.IO.File]::Delete($rotatedPath) }
+      [System.IO.File]::Move($logPath, $rotatedPath)
+    }
+    Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
+  } catch {
+    # A locked/unwritable log must not abort a verified application update.
+  }
 }
 
 function Get-Sha256Hex([string]$LiteralPath) {
@@ -6035,6 +6166,10 @@ function registerIpc() {
   ipcMain.handle('app:get-scheduled-work', (_event, payload) => getScheduledWorkForRenderer(payload));
   ipcMain.handle('app:get-plugin-pairing', () => ({ok:true,...getPluginPairing()}));
   ipcMain.handle('app:rotate-plugin-pairing-token', () => ({ok:true,...getPluginPairing(true)}));
+  ipcMain.handle('app:get-browser-plugins', (_event, payload) => getBrowserPluginsForRenderer(payload));
+  ipcMain.handle('app:set-browser-plugin-enabled', (_event, payload) => setBrowserPluginEnabledForRenderer(payload));
+  ipcMain.handle('app:prepare-browser-extension', () => prepareBrowserExtensionForRenderer());
+  ipcMain.handle('app:open-browser-extension-settings', (_event, payload) => openBrowserExtensionSettingsForRenderer(payload));
   ipcMain.handle('app:check-for-updates', () => checkForPortableUpdate());
   ipcMain.handle('app:start-portable-update', (_event, payload) => startPortableUpdate(payload));
   ipcMain.handle('app:open-external-url', async (_event, payload) => {
@@ -6087,15 +6222,20 @@ function registerIpc() {
   ipcMain.handle('app:merge-records-by-whitelist', () => mergeRecordsByCurrentWhitelist());
   ipcMain.handle('app:clear-all-data', () => clearAllData());
   ipcMain.handle('app:clear-diagnostic-logs', () => {
-    appState.diagnosticLogs = [];
     try {
       const logFilePath = getLogFilePath();
-      ensureWritableLogFile(logFilePath);
+      fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+      if (fs.existsSync(`${logFilePath}.1`)) fs.unlinkSync(`${logFilePath}.1`);
       fs.writeFileSync(logFilePath, '', 'utf8');
-    } catch {
-      // Ignore clear-log file failures.
+    } catch (error) {
+      return { ok: false, error: 'clear_logs_failed', detail: error?.message || String(error) };
     }
-    scheduleSave();
+    appState.diagnosticLogs = [];
+    try {
+      if (!persistState()) return { ok: false, error: 'persist_logs_failed', detail: '日志文件已清空，但诊断记录保存失败。' };
+    } catch (error) {
+      return { ok: false, error: 'persist_logs_failed', detail: error?.message || String(error) };
+    }
     emitState();
     return { ok: true };
   });
@@ -6124,14 +6264,6 @@ function registerIpc() {
   ipcMain.handle('clipboard:get-history', () => getClipboardHistoryForRenderer());
   ipcMain.handle('clipboard:write-item', (_event, payload) => writeClipboardItem(payload));
   ipcMain.handle('clipboard:restore-history-item', (_event, payload) => restoreClipboardHistoryItem(payload?.id));
-}
-
-function safeClipboardFormats() {
-  try {
-    return clipboard.availableFormats();
-  } catch {
-    return [];
-  }
 }
 
 function inferImageMime(dataUrl) {
@@ -6185,11 +6317,11 @@ function parseClipboardUnicodeList(buffer) {
     .filter(Boolean);
 }
 
-function readClipboardFormatDetails(formats) {
+function readClipboardFormatDetails(formats, rawDetails = []) {
   return formats.map(format => {
     const detail = { name: format };
     try {
-      const buffer = clipboard.readBuffer(format);
+      const buffer = rawDetails.find(item => item.name === format)?.buffer;
       if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
         return detail;
       }
@@ -6210,8 +6342,8 @@ function readClipboardFormatDetails(formats) {
   });
 }
 
-function createOtherClipboardSnapshot(formats, capturedAt) {
-  const details = readClipboardFormatDetails(formats);
+function createOtherClipboardSnapshot(formats, capturedAt, rawDetails) {
+  const details = readClipboardFormatDetails(formats, rawDetails);
   const detailDigest = hashClipboardPayload(JSON.stringify(details));
   return {
     id: `clip-${capturedAt}-${detailDigest.slice(0, 10)}`,
@@ -6223,53 +6355,43 @@ function createOtherClipboardSnapshot(formats, capturedAt) {
   };
 }
 
-function readClipboardSnapshot() {
+function createClipboardSnapshot({ formats = [], image, text, rawDetails = [] }) {
   const capturedAt = Date.now();
-  const formats = safeClipboardFormats();
-
-  try {
-    const image = clipboard.readImage();
-    if (image && !image.isEmpty()) {
-      const size = image.getSize();
-      const dataUrl = image.toDataURL();
-      const imageType = inferImageMime(dataUrl);
-      return {
-        id: `clip-${capturedAt}-${hashClipboardPayload(`${size.width}x${size.height}:${dataUrl.slice(0, 256)}:${dataUrl.length}`).slice(0, 10)}`,
-        kind: 'image',
-        capturedAt: new Date(capturedAt).toISOString(),
-        formats,
-        title: `${size.width} × ${size.height} ${imageType.toUpperCase()}`,
-        image: {
-          dataUrl,
-          thumbnailDataUrl: createClipboardThumbnailDataUrl(image),
-          width: size.width,
-          height: size.height,
-          type: imageType,
-          byteLength: Buffer.byteLength(dataUrl.slice(dataUrl.indexOf(',') + 1), 'base64'),
-        },
-      };
-    }
-  } catch (error) {
-    addDiagnosticLog('warn', '读取剪贴板图片失败', error?.message || String(error));
+  if (image && !image.isEmpty()) {
+    const size = image.getSize();
+    const dataUrl = image.toDataURL();
+    const imageType = inferImageMime(dataUrl);
+    return {
+      id: `clip-${capturedAt}-${hashClipboardPayload(dataUrl).slice(0, 10)}`,
+      kind: 'image',
+      capturedAt: new Date(capturedAt).toISOString(),
+      formats,
+      title: `${size.width} × ${size.height} ${imageType.toUpperCase()}`,
+      image: {
+        dataUrl,
+        thumbnailDataUrl: createClipboardThumbnailDataUrl(image),
+        width: size.width,
+        height: size.height,
+        type: imageType,
+        byteLength: Buffer.byteLength(dataUrl.slice(dataUrl.indexOf(',') + 1), 'base64'),
+      },
+    };
   }
-
-  try {
-    const text = clipboard.readText();
-    if (typeof text === 'string' && text.length > 0) {
-      return {
-        id: `clip-${capturedAt}-${hashClipboardPayload(text).slice(0, 10)}`,
-        kind: 'text',
-        capturedAt: new Date(capturedAt).toISOString(),
-        formats,
-        title: text.slice(0, 80).replace(/\s+/g, ' ') || '文本',
-        text,
-      };
-    }
-  } catch (error) {
-    addDiagnosticLog('warn', '读取剪贴板文本失败', error?.message || String(error));
+  if (typeof text === 'string' && text.length > 0) {
+    return {
+      id: `clip-${capturedAt}-${hashClipboardPayload(text).slice(0, 10)}`,
+      kind: 'text',
+      capturedAt: new Date(capturedAt).toISOString(),
+      formats,
+      title: text.slice(0, 80).replace(/\s+/g, ' ') || '文本',
+      text,
+    };
   }
+  return createOtherClipboardSnapshot(formats, capturedAt, rawDetails);
+}
 
-  return createOtherClipboardSnapshot(formats, capturedAt);
+async function readClipboardSnapshot() {
+  return createClipboardSnapshot(await clipboardAdapter.read());
 }
 
 function getClipboardSignature(snapshot) {
@@ -6294,13 +6416,44 @@ function rememberCurrentClipboardSnapshot(snapshot, signature = getClipboardSign
   return snapshot;
 }
 
-function readStableClipboardSnapshot() {
-  const snapshot = readClipboardSnapshot();
-  const signature = getClipboardSignature(snapshot);
-  if (signature && signature === currentClipboardSignature && currentClipboardSnapshot) {
-    return currentClipboardSnapshot;
+function invalidateClipboardOperations() {
+  clipboardGeneration += 1;
+  clipboardCapturePending = null;
+  clipboardCaptureRequested = false;
+  lastClipboardSignature = '';
+  lastAppClipboardWriteSignature = '';
+  lastAppClipboardWriteAtMs = 0;
+  currentClipboardSignature = '';
+  currentClipboardSnapshot = null;
+}
+
+function enqueueClipboardOperation(operation, cancelledValue = null) {
+  const generation = clipboardGeneration;
+  const isCurrent = () => !clipboardOperationsClosed && generation === clipboardGeneration;
+  const pending = clipboardOperationQueue.then(() => isCurrent() ? operation(isCurrent) : cancelledValue);
+  // A rejected read/write must not prevent later clipboard operations.
+  clipboardOperationQueue = pending.catch(() => {});
+  return pending;
+}
+
+async function readStableClipboardSnapshot() {
+  const generation = clipboardGeneration;
+  try {
+    return await enqueueClipboardOperation(async isCurrent => {
+      const snapshot = await readClipboardSnapshot();
+      if (!isCurrent()) return null;
+      const signature = getClipboardSignature(snapshot);
+      if (signature && signature === currentClipboardSignature && currentClipboardSnapshot) {
+        return currentClipboardSnapshot;
+      }
+      return rememberCurrentClipboardSnapshot(snapshot, signature);
+    });
+  } catch (error) {
+    if (!clipboardOperationsClosed && generation === clipboardGeneration) {
+      addDiagnosticLog('warn', 'Clipboard read failed', error?.message || String(error));
+    }
+    return null;
   }
-  return rememberCurrentClipboardSnapshot(snapshot, signature);
 }
 
 function markClipboardWriteByApp(signature) {
@@ -6325,14 +6478,10 @@ function emitClipboardChanged(snapshot) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
-  try {
-    mainWindow.webContents.send('clipboard:changed', {
-      current: snapshot,
-      history: getClipboardHistoryForRenderer(),
-    });
-  } catch {
-    // Ignore renderer update failures.
-  }
+  safeSendToRenderer('clipboard:changed', {
+    current: snapshot,
+    history: getClipboardHistoryForRenderer(),
+  });
 }
 
 function pushClipboardHistory(snapshot, source = 'unknown') {
@@ -6344,12 +6493,13 @@ function pushClipboardHistory(snapshot, source = 'unknown') {
     return false;
   }
   rememberCurrentClipboardSnapshot(snapshot, signature);
-  lastClipboardSignature = signature;
   if (snapshot.kind === 'other' && (!Array.isArray(snapshot.formats) || snapshot.formats.length === 0)) {
+    lastClipboardSignature = signature;
     emitClipboardChanged(snapshot);
     return false;
   }
   if (shouldIgnoreClipboardWriteByApp(signature)) {
+    lastClipboardSignature = signature;
     addDiagnosticLog('debug', 'Clipboard change ignored because it was written by KewuToolbox', source);
     emitClipboardChanged(snapshot);
     return false;
@@ -6362,6 +6512,7 @@ function pushClipboardHistory(snapshot, source = 'unknown') {
     return false;
   }
 
+  lastClipboardSignature = signature;
   emitClipboardChanged(snapshot);
   return true;
 }
@@ -6391,32 +6542,50 @@ function getClipboardHistoryForRenderer() {
   });
 }
 
-function restoreClipboardHistoryItem(id) {
+async function restoreClipboardHistoryItem(id) {
+  const generation = clipboardGeneration;
   try {
-    const item = getSqliteStateStore(getStatePath()).getClipboardHistoryItem(id, { hydrateImages: true });
-    if (!item) {
-      return { ok: false, error: 'not_found' };
-    }
-    if (item.kind === 'text') {
-      return writeClipboardItem({ kind: 'text', text: item.text || '' });
-    }
-    if (item.kind === 'image') {
-      return writeClipboardItem({ kind: 'image', dataUrl: item.image?.dataUrl || '' });
-    }
-    return { ok: false, error: 'unsupported_kind' };
+    return await enqueueClipboardOperation(async isCurrent => {
+      const item = getSqliteStateStore(getStatePath()).getClipboardHistoryItem(id, { hydrateImages: true });
+      if (!item) return { ok: false, error: 'not_found' };
+      if (item.kind === 'text') return performClipboardWrite({ kind: 'text', text: item.text || '' }, isCurrent);
+      if (item.kind === 'image') return performClipboardWrite({ kind: 'image', dataUrl: item.image?.dataUrl || '' }, isCurrent);
+      return { ok: false, error: 'unsupported_kind' };
+    }, { ok: false, error: 'operation_cancelled' });
   } catch (error) {
-    addDiagnosticLog('error', 'Failed to restore clipboard history item', error?.message || String(error));
+    if (!clipboardOperationsClosed && generation === clipboardGeneration) {
+      addDiagnosticLog('error', 'Failed to restore clipboard history item', error?.message || String(error));
+    }
     return { ok: false, error: 'restore_failed', detail: error?.message || String(error) };
   }
 }
 
 function captureClipboardNow(source = 'unknown') {
-  try {
-    return pushClipboardHistory(readClipboardSnapshot(), source);
-  } catch (error) {
-    addDiagnosticLog('warn', 'Clipboard capture failed', error?.message || String(error));
-    return false;
+  if (isStoppingClipboardMonitoring || clipboardOperationsClosed) return Promise.resolve(false);
+  if (clipboardCapturePending) {
+    clipboardCaptureRequested = true;
+    return clipboardCapturePending;
   }
+  const generation = clipboardGeneration;
+  const pending = enqueueClipboardOperation(async isCurrent => {
+    const snapshot = await readClipboardSnapshot();
+    return isCurrent() && !isStoppingClipboardMonitoring ? pushClipboardHistory(snapshot, source) : false;
+  }, false).catch(error => {
+    if (!clipboardOperationsClosed && generation === clipboardGeneration) {
+      addDiagnosticLog('warn', 'Clipboard capture failed', error?.message || String(error));
+    }
+    return false;
+  }).finally(() => {
+    if (clipboardCapturePending !== pending) return;
+    clipboardCapturePending = null;
+    const recapture = clipboardCaptureRequested;
+    clipboardCaptureRequested = false;
+    if (recapture && generation === clipboardGeneration && !isStoppingClipboardMonitoring && !clipboardOperationsClosed) {
+      void captureClipboardNow('coalesced-event');
+    }
+  });
+  clipboardCapturePending = pending;
+  return pending;
 }
 
 function getClipboardListenerExecutablePath() {
@@ -6459,7 +6628,7 @@ function handleClipboardListenerLine(line) {
     clipboardCaptureTimer = setTimeout(() => {
       clipboardCaptureTimer = null;
       if (!isStoppingClipboardMonitoring) {
-        captureClipboardNow('native-event');
+        void captureClipboardNow('native-event');
       }
     }, 30);
     return;
@@ -6480,11 +6649,11 @@ function handleClipboardListenerStdout(chunk) {
 }
 
 function startClipboardPollingFallback(reason) {
-  if (clipboardTimer) {
+  if (clipboardTimer || isStoppingClipboardMonitoring || clipboardOperationsClosed) {
     return;
   }
   addDiagnosticLog('warn', 'Using clipboard polling fallback', reason || '');
-  clipboardTimer = setInterval(() => captureClipboardNow('polling-fallback'), CLIPBOARD_POLL_INTERVAL_MS);
+  clipboardTimer = setInterval(() => { void captureClipboardNow('polling-fallback'); }, CLIPBOARD_POLL_INTERVAL_MS);
 }
 
 function startNativeClipboardListener() {
@@ -6537,6 +6706,8 @@ function startNativeClipboardListener() {
 
 function stopClipboardMonitoring() {
   isStoppingClipboardMonitoring = true;
+  clipboardOperationsClosed = true;
+  invalidateClipboardOperations();
   if (clipboardCaptureTimer) {
     clearTimeout(clipboardCaptureTimer);
     clipboardCaptureTimer = null;
@@ -6551,6 +6722,8 @@ function stopClipboardMonitoring() {
     try {
       processToStop.removeAllListeners('exit');
       processToStop.removeAllListeners('error');
+      processToStop.stdout?.removeAllListeners('data');
+      processToStop.stderr?.removeAllListeners('data');
       processToStop.on('error', () => {});
       processToStop.kill();
     } catch {
@@ -6563,47 +6736,52 @@ function stopClipboardMonitoring() {
 function startClipboardMonitoring() {
   stopClipboardMonitoring();
   isStoppingClipboardMonitoring = false;
-  captureClipboardNow('startup');
+  clipboardOperationsClosed = false;
+  void captureClipboardNow('startup');
   if (!startNativeClipboardListener()) {
     startClipboardPollingFallback('native-listener-unavailable');
   }
 }
 
-function writeClipboardItem(payload) {
+async function performClipboardWrite(payload, isCurrent) {
   const kind = payload?.kind;
+  let intended;
+  if (kind === 'text') {
+    const text = typeof payload?.text === 'string' ? payload.text : '';
+    intended = createClipboardSnapshot({ formats: ['text/plain'], text });
+    await clipboardAdapter.writeText(text);
+  } else if (kind === 'image') {
+    const dataUrl = typeof payload?.dataUrl === 'string' ? payload.dataUrl : '';
+    if (!dataUrl.startsWith('data:image/')) {
+      return { ok: false, error: 'invalid_image' };
+    }
+    const image = nativeImage.createFromDataURL(dataUrl);
+    if (!image || image.isEmpty()) {
+      return { ok: false, error: 'invalid_image' };
+    }
+    intended = createClipboardSnapshot({ formats: ['image/png'], image });
+    await clipboardAdapter.writeImage(image);
+  } else return { ok: false, error: 'unsupported_kind' };
+  if (!isCurrent()) return { ok: false, error: 'operation_cancelled' };
+  // Mark the content actually requested, so an external copy during our readback
+  // is never mistaken for our own clipboard write.
+  markClipboardWriteByApp(getClipboardSignature(intended));
+  const snapshot = await readClipboardSnapshot();
+  if (!isCurrent()) return { ok: false, error: 'operation_cancelled' };
+  rememberCurrentClipboardSnapshot(snapshot);
+  emitClipboardChanged(snapshot);
+  return { ok: true };
+}
+
+async function writeClipboardItem(payload) {
+  const generation = clipboardGeneration;
   try {
-    if (kind === 'text') {
-      const text = typeof payload?.text === 'string' ? payload.text : '';
-      clipboard.writeText(text);
-      const snapshot = readClipboardSnapshot();
-      const signature = getClipboardSignature(snapshot);
-      rememberCurrentClipboardSnapshot(snapshot, signature);
-      markClipboardWriteByApp(signature);
-      emitClipboardChanged(snapshot);
-      return { ok: true };
-    }
-
-    if (kind === 'image') {
-      const dataUrl = typeof payload?.dataUrl === 'string' ? payload.dataUrl : '';
-      if (!dataUrl.startsWith('data:image/')) {
-        return { ok: false, error: 'invalid_image' };
-      }
-      const image = nativeImage.createFromDataURL(dataUrl);
-      if (!image || image.isEmpty()) {
-        return { ok: false, error: 'invalid_image' };
-      }
-      clipboard.writeImage(image);
-      const snapshot = readClipboardSnapshot();
-      const signature = getClipboardSignature(snapshot);
-      rememberCurrentClipboardSnapshot(snapshot, signature);
-      markClipboardWriteByApp(signature);
-      emitClipboardChanged(snapshot);
-      return { ok: true };
-    }
-
-    return { ok: false, error: 'unsupported_kind' };
+    return await enqueueClipboardOperation(isCurrent => performClipboardWrite(payload, isCurrent),
+      { ok: false, error: 'operation_cancelled' });
   } catch (error) {
-    addDiagnosticLog('error', 'Failed to write clipboard item', error?.message || String(error));
+    if (!clipboardOperationsClosed && generation === clipboardGeneration) {
+      addDiagnosticLog('error', 'Failed to write clipboard item', error?.message || String(error));
+    }
     return { ok: false, error: 'write_failed', detail: error?.message || String(error) };
   }
 }

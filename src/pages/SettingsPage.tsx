@@ -190,6 +190,13 @@ export default function SettingsPage() {
   const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
   const [pluginPairing, setPluginPairing] = useState<{ endpoint: string; token: string; permissions: string[] } | null>(null);
   const [pairingVisible, setPairingVisible] = useState(false);
+  const [browserPlugins, setBrowserPlugins] = useState<BrowserPluginStatus[]>([]);
+  const [browserPluginError, setBrowserPluginError] = useState('');
+  const [browserPluginBusy, setBrowserPluginBusy] = useState<string | null>(null);
+  const browserPluginGeneration = useRef(0);
+  const browserPluginMutationEpoch = useRef(0);
+  const [browserExtensionFiles, setBrowserExtensionFiles] = useState<{ path: string; version: string } | null>(null);
+  const [preparingBrowserExtension, setPreparingBrowserExtension] = useState(false);
   const loadPairing = async (rotate = false) => {
     try {
       const result = rotate ? await window.desktopApi?.rotatePluginPairingToken() : await window.desktopApi?.getPluginPairing();
@@ -318,6 +325,83 @@ export default function SettingsPage() {
             : tabParam === 'console'
               ? 'console'
               : 'general';
+
+  useEffect(() => {
+    const generation = ++browserPluginGeneration.current;
+    setBrowserPlugins([]);
+    setBrowserPluginError('');
+    setBrowserPluginBusy(null);
+    setPreparingBrowserExtension(false);
+    setBrowserExtensionFiles(null);
+    if (tab !== 'plugins') return;
+    let inFlight = false;
+    const refresh = async () => {
+      if (inFlight || !window.desktopApi?.getBrowserPlugins) return;
+      inFlight = true;
+      const mutationEpoch = browserPluginMutationEpoch.current;
+      try {
+        const result = await window.desktopApi.getBrowserPlugins({ expectedDataDirectoryPath: state.dataDirectoryPath });
+        if (browserPluginGeneration.current !== generation || browserPluginMutationEpoch.current !== mutationEpoch) return;
+        if (!result.ok || !result.plugins) throw new Error(result.detail || '读取浏览器采集状态失败');
+        setBrowserPlugins(result.plugins);
+        setBrowserPluginError('');
+      } catch (reason) {
+        if (browserPluginGeneration.current === generation) setBrowserPluginError(reason instanceof Error ? reason.message : '读取失败');
+      } finally { inFlight = false; }
+    };
+    void refresh();
+    const timer = window.setInterval(() => { void refresh(); }, 3000);
+    return () => { window.clearInterval(timer); browserPluginGeneration.current += 1; };
+  }, [tab, state.dataDirectoryPath]);
+
+  const setBrowserCollectionEnabled = async (plugin: BrowserPluginStatus, enabled: boolean) => {
+    if (browserPluginBusy || !window.desktopApi?.setBrowserPluginEnabled) return;
+    const generation = browserPluginGeneration.current;
+    browserPluginMutationEpoch.current += 1;
+    setBrowserPluginBusy(plugin.pluginId);
+    try {
+      const result = await window.desktopApi.setBrowserPluginEnabled({ pluginId: plugin.pluginId, enabled, expectedDataDirectoryPath: state.dataDirectoryPath });
+      if (browserPluginGeneration.current !== generation) return;
+      if (!result.ok || !result.plugin) throw new Error(result.detail || '保存网页采集状态失败');
+      setBrowserPlugins(items => items.map(item => item.pluginId === plugin.pluginId ? result.plugin! : item));
+      toast.success(enabled ? '网页采集已启用，等待插件同步' : '已停止接收网页采集记录');
+    } catch (reason) {
+      if (browserPluginGeneration.current === generation) toast.error('修改网页采集状态失败', { description: reason instanceof Error ? reason.message : '请重试' });
+    } finally {
+      if (browserPluginGeneration.current === generation) setBrowserPluginBusy(null);
+    }
+  };
+
+  const prepareBrowserExtensionFiles = async () => {
+    if (preparingBrowserExtension) return;
+    const generation = browserPluginGeneration.current;
+    setPreparingBrowserExtension(true);
+    try {
+      const result = await window.desktopApi?.prepareBrowserExtension();
+      if (browserPluginGeneration.current !== generation) return;
+      if (!result?.ok || !result.path || !result.version) {
+        const description = result?.error === 'browser_extension_conflict' ? '同版本插件目录已有修改或未知文件，已保留原文件；请使用 ZIP 备用方式或先备份该目录。'
+          : result?.error === 'source_missing' ? '软件未附带插件文件，请使用 ZIP 备用方式。' : result?.detail || '请在桌面应用中准备插件文件';
+        throw new Error(description);
+      }
+      setBrowserExtensionFiles({ path: result.path, version: result.version });
+      toast.success('插件文件已准备好，请在浏览器中完成首次加载');
+    } catch (reason) {
+      if (browserPluginGeneration.current === generation) toast.error('准备插件文件失败', { description: reason instanceof Error ? reason.message : '请重试' });
+    } finally {
+      if (browserPluginGeneration.current === generation) setPreparingBrowserExtension(false);
+    }
+  };
+
+  const openBrowserExtensions = async (browserId: 'edge' | 'chrome') => {
+    try {
+      const result = await window.desktopApi?.openBrowserExtensionSettings({ browserId });
+      if (!result?.ok) throw new Error(result?.error === 'browser_not_found' ? `未找到已安装的 ${browserId === 'edge' ? 'Edge' : 'Chrome'}，请自行打开扩展管理页。`
+        : result?.detail || '未找到浏览器，请自行打开扩展管理页');
+    } catch (reason) {
+      toast.error('打开浏览器失败', { description: reason instanceof Error ? reason.message : '请重试' });
+    }
+  };
 
   const sortedSoundFiles = useMemo(
     () =>
@@ -1074,6 +1158,8 @@ export default function SettingsPage() {
     try {
       await clearDiagnosticLogs();
       toast.success('已清空日志');
+    } catch (reason) {
+      toast.error('清空日志失败', { description: reason instanceof Error ? reason.message : '请重试' });
     } finally {
       setIsClearingLogs(false);
     }
@@ -1941,6 +2027,27 @@ export default function SettingsPage() {
           </TabsContent>
           <TabsContent value="plugins" className="space-y-4">
             <Card className="p-4 bg-card border-border space-y-3">
+              <div className="space-y-1">
+                <h3 className="text-sm font-semibold text-foreground">浏览器网页采集</h3>
+                <p className="text-xs text-muted-foreground">在这里暂停或恢复每个已配对浏览器的网页采集，重启后保留。暂停后立即停止接收网页记录；插件同步开关后停止读取标签内容。</p>
+                <p className="text-xs text-muted-foreground">插件通常每 30 秒同步一次开关；未连接的浏览器会在重连后应用。</p>
+                <p className="text-xs text-muted-foreground">此开关不等同于浏览器禁用扩展，也不影响系统原生的浏览器窗口统计。</p>
+              </div>
+              {browserPluginError && <p role="alert" className="text-xs text-destructive">{browserPluginError}</p>}
+              {browserPlugins.length === 0 ? (
+                <p className="py-2 text-xs text-muted-foreground">暂无已配对浏览器。首次安装并完成配对后会显示在这里；需要浏览器插件 1.1.1 或更高版本。</p>
+              ) : browserPlugins.map(plugin => (
+                <div key={plugin.pluginId} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/70 p-3">
+                  <div className="min-w-0 space-y-1">
+                    <p className="text-sm font-medium text-foreground">{plugin.displayName}</p>
+                    <p className="text-xs text-muted-foreground">{plugin.online ? '在线' : '未连接'} · {plugin.enabled ? '网页采集已启用' : '网页采集已暂停'} · v{plugin.pluginVersion}</p>
+                    <p className="text-[11px] text-muted-foreground">最近连接：{new Date(plugin.lastSeenAt).toLocaleString('zh-CN')}</p>
+                  </div>
+                  <Switch aria-label={`${plugin.displayName} 网页采集`} checked={plugin.enabled} disabled={browserPluginBusy !== null} onCheckedChange={enabled => void setBrowserCollectionEnabled(plugin, enabled)} />
+                </div>
+              ))}
+            </Card>
+            <Card className="p-4 bg-card border-border space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h3 className="text-sm font-semibold text-foreground">插件配对</h3>
@@ -1961,30 +2068,38 @@ export default function SettingsPage() {
             </Card>
             <Card className="p-4 bg-card border-border space-y-4">
               <div className="space-y-1">
-                <h3 className="text-sm font-semibold text-foreground">官方插件下载</h3>
+                <h3 className="text-sm font-semibold text-foreground">安装官方插件</h3>
                 <p className="text-xs text-muted-foreground">
-                  当前版本：v{appVersion}。可下载官方浏览器插件并在浏览器扩展管理页加载。
+                  当前软件版本：v{appVersion}。浏览器插件尚未上架商店，首次加载需要在浏览器中确认；安装后可直接在本页暂停或恢复网页采集。
                 </p>
               </div>
 
-              <div className="rounded-lg border border-border/70 p-3 flex items-center justify-between gap-3">
+              <div className="rounded-lg border border-border/70 p-3 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1">
                   <p className="text-sm font-medium text-foreground">浏览器桥接插件</p>
                   <p className="text-xs text-muted-foreground">
-                    下载地址将自动拼接到 Release：`browser-extension.zip`
+                    先准备插件文件，再在 Edge 或 Chrome 扩展页启用开发者模式，选择“加载已解压的扩展程序”。
                   </p>
                 </div>
-                <Button type="button" className="gap-1.5" onClick={() => void openOfficialBrowserPluginDownload()}>
-                  <Download className="w-4 h-4" />
-                  下载官方插件
-                </Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button type="button" disabled={preparingBrowserExtension} onClick={() => void prepareBrowserExtensionFiles()}>{preparingBrowserExtension ? '正在准备…' : '准备插件文件'}</Button>
+                  <Button type="button" variant="outline" className="gap-1.5" onClick={() => void openOfficialBrowserPluginDownload()}><Download className="w-4 h-4" />下载 ZIP 备用</Button>
+                </div>
+                </div>
+                {browserExtensionFiles && <div className="space-y-2">
+                  <label className="text-xs text-muted-foreground">插件 v{browserExtensionFiles.version} 的加载目录</label>
+                  <div className="flex gap-2"><Input aria-label="浏览器插件加载目录" readOnly value={browserExtensionFiles.path} /><Button variant="outline" onClick={() => void copyPairingValue(browserExtensionFiles.path)}>复制目录</Button></div>
+                  <div className="flex flex-wrap gap-2"><Button variant="outline" onClick={() => void openBrowserExtensions('edge')}>打开 Edge 扩展页</Button><Button variant="outline" onClick={() => void openBrowserExtensions('chrome')}>打开 Chrome 扩展页</Button></div>
+                  <p className="text-xs text-muted-foreground">加载完成后，使用上方地址和密钥配对。准备文件不会自动修改浏览器。</p>
+                </div>}
               </div>
 
               <div className="rounded-lg border border-border/70 p-3 flex items-center justify-between gap-3">
                 <div className="space-y-1">
                   <p className="text-sm font-medium text-foreground">VSCode 工作区桥接插件</p>
                   <p className="text-xs text-muted-foreground">
-                    下载地址将自动拼接到 Release：`vscode-extension.zip`
+                    下载后按说明安装工作区插件，并完成配对。
                   </p>
                 </div>
                 <Button type="button" className="gap-1.5" onClick={() => void openOfficialVsCodePluginDownload()}>
@@ -2186,7 +2301,7 @@ export default function SettingsPage() {
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold text-foreground">运行日志</h3>
                 <p className="text-xs text-muted-foreground">
-                  显示主进程输出的错误与关键事件，日志文件会写入数据目录。
+                  显示最近 500 条错误与关键事件。文件超过约 5 MiB 后轮转，只留一份备份，不按天删除；清空日志会同时清除备份。
                 </p>
               </div>
 

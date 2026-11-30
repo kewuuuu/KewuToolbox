@@ -3,6 +3,17 @@ import type { ArchiveGroup, CollectionMap, CollectionName, CollectionPage, Colle
 import type { MonitoringDerivedRow, MonitoringDerivedTagStat } from '@/lib/analyticsReadModel';
 
 declare global {
+  interface BrowserPluginStatus {
+    pluginId: string;
+    displayName: string;
+    pluginVersion: string;
+    browserId: string;
+    extensionId?: string;
+    lastSeenAt: string;
+    enabled: boolean;
+    revision: number;
+    online: boolean;
+  }
   interface SetDataFilePathResult {
     ok: boolean;
     path?: string;
@@ -265,6 +276,10 @@ declare global {
       getFocusTotals: (payload: { startMs: number; endMs: number }) => Promise<{ ok: boolean; totals: Array<{ classificationKey: string; seconds: number }> }>;
       getPluginPairing: () => Promise<{ ok: boolean; endpoint: string; token: string; permissions: string[] }>;
       rotatePluginPairingToken: () => Promise<{ ok: boolean; endpoint: string; token: string; permissions: string[] }>;
+      getBrowserPlugins: (payload?: { expectedDataDirectoryPath?: string }) => Promise<{ ok: boolean; plugins?: BrowserPluginStatus[]; error?: string; detail?: string }>;
+      setBrowserPluginEnabled: (payload: { pluginId: string; enabled: boolean; expectedDataDirectoryPath?: string }) => Promise<{ ok: boolean; plugin?: BrowserPluginStatus; error?: string; detail?: string }>;
+      prepareBrowserExtension: () => Promise<{ ok: boolean; path?: string; version?: string; error?: string; detail?: string }>;
+      openBrowserExtensionSettings: (payload: { browserId: 'edge' | 'chrome' }) => Promise<{ ok: boolean; error?: string; detail?: string }>;
       getActivityData: (payload: {
         startMs: number;
         endMs: number;
@@ -316,7 +331,7 @@ declare global {
       flushUserState: (partial: Partial<AppUserState>, meta?: { expectedDataDirectoryPath?: string }) => { ok: boolean };
       mergeRecordsByWhitelist: () => Promise<{ ok: boolean; changedCount: number; state: AppState }>;
       clearAllData: () => Promise<AppState>;
-      clearDiagnosticLogs: () => Promise<{ ok: boolean }>;
+      clearDiagnosticLogs: () => Promise<{ ok: boolean; error?: string; detail?: string }>;
       notify: (payload: { title: string; body?: string }) => Promise<{ ok: boolean; error?: string }>;
       shutdownSystem: (payload: {
         expectedDataDirectoryPath?: string;

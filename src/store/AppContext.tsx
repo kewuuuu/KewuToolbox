@@ -1799,7 +1799,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const clearDiagnosticLogs = useCallback(async () => {
     if (isElectronRuntime() && window.desktopApi?.clearDiagnosticLogs) {
-      await window.desktopApi.clearDiagnosticLogs();
+      const result = await window.desktopApi.clearDiagnosticLogs();
+      if (!result?.ok) throw new Error(result?.detail || '清空日志失败，请检查日志文件是否被占用以及磁盘写入权限');
       return;
     }
     setState(s => ({ ...s, diagnosticLogs: [] }));

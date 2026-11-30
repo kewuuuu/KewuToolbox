@@ -4,9 +4,15 @@ const HEARTBEAT_MINUTES = 0.5;
 const PLUGIN_ID = 'official-browser-bridge';
 const PLUGIN_NAME = 'Kewu 浏览器桥接插件';
 const PROTOCOL_VERSION = '1.1';
+const CONTROL_VERSION = 1;
 const PLUGIN_COMPATIBILITY = [
   {
-    pluginVersion: '1.1.0', compatibleKewuToolboxVersions: '>=2.5.0 <3.0.0',
+    pluginVersion: '1.1.1', compatibleKewuToolboxVersions: '>=2.5.1 <3.0.0',
+    protocolVersion: PROTOCOL_VERSION,
+    notes: 'Requires persistent per-instance browser collection control. Unsupported desktops never receive tab data.',
+  },
+  {
+    pluginVersion: '1.1.0', compatibleKewuToolboxVersions: '>=2.5.0 <2.5.1',
     protocolVersion: PROTOCOL_VERSION,
     notes: 'Requires desktop pairing, loopback endpoint and token authentication.',
   },
@@ -34,6 +40,8 @@ let pushQueued = false;
 let pushRunning = false;
 let pushPending = false;
 let installationIdPromise;
+let pausedUntil = 0;
+let lastBridgeStatus;
 
 async function getBridgeRequestOptions() {
   const config = await chrome.storage.local.get(['kewuBridgeToken', 'kewuBridgeEndpoint']);
@@ -103,11 +111,69 @@ async function getPluginMeta() {
     id: `${PLUGIN_ID}-${detectBrowser()}-${await getInstallationId()}`,
     name: PLUGIN_NAME,
     version: manifest.version,
-    minAppVersion: '2.5.0',
+    minAppVersion: '2.5.1',
+    browserId: detectBrowser(),
+    extensionId: chrome.runtime.id,
     homepageUrl: manifest.homepage_url || undefined,
     isOfficial: true,
     compatibility: PLUGIN_COMPATIBILITY,
   };
+}
+
+async function saveBridgeStatus(state, detail) {
+  if (lastBridgeStatus?.state === state && lastBridgeStatus?.detail === detail) return;
+  await chrome.storage.local.set({
+    kewuBridgeStatus: { state, detail, updatedAt: new Date().toISOString() },
+  });
+  lastBridgeStatus = { state, detail };
+}
+
+async function assertCurrentPairing(bridge) {
+  const current = await getBridgeRequestOptions();
+  if (current.endpoint !== bridge.endpoint || current.headers.Authorization !== bridge.headers.Authorization) {
+    throw new Error('pairing_changed');
+  }
+}
+
+async function requestBrowserControl(bridge, plugin) {
+  const response = await fetch(bridge.endpoint, {
+    method: 'POST',
+    headers: bridge.headers,
+    signal: AbortSignal.timeout(5000),
+    body: JSON.stringify({
+      protocolVersion: PROTOCOL_VERSION,
+      source: 'browser-extension',
+      requestType: 'browser-control',
+      plugin,
+    }),
+  });
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) throw new Error('pairing_required');
+    if (response.status === 400 || response.status === 404) throw new Error('browser_control_unsupported');
+    throw new Error(`bridge_http_${response.status}`);
+  }
+  const data = await response.json();
+  const control = data?.control;
+  if (data?.ok !== true || data.requestType !== 'browser-control' || control?.version !== CONTROL_VERSION ||
+      typeof control.enabled !== 'boolean' || !Number.isSafeInteger(control.revision) || control.revision < 1) {
+    throw new Error('browser_control_unsupported');
+  }
+  pausedUntil = control.enabled ? 0 : Date.now() + HEARTBEAT_MINUTES * 60 * 1000;
+  await saveBridgeStatus(control.enabled ? 'enabled' : 'paused');
+  return control;
+}
+
+async function refreshBrowserControl() {
+  try {
+    const bridge = await getBridgeRequestOptions();
+    const plugin = await getPluginMeta();
+    const control = await requestBrowserControl(bridge, plugin);
+    return { bridge, plugin, control };
+  } catch (error) {
+    await saveBridgeStatus(error.message === 'browser_control_unsupported' ? 'unsupported' :
+      error.message === 'pairing_required' ? 'pairing-required' : 'error', error.message);
+    throw error;
+  }
 }
 
 function normalizeDomainFromUrl(url) {
@@ -154,7 +220,11 @@ function normalizeWebUrlFromUrl(url) {
   }
 }
 
-async function collectSnapshot() {
+async function collectSnapshot(session) {
+  const { bridge, plugin, control } = session || await refreshBrowserControl();
+  // Never query tabs or their focus/title/URL until the authenticated desktop
+  // explicitly supports collection control and has enabled this installation.
+  if (!control.enabled) return null;
   const browserId = detectBrowser();
   const processName = browserIdToProcessName(browserId);
   const [allTabs, activeTabs, lastFocusedWindow] = await Promise.all([
@@ -163,6 +233,7 @@ async function collectSnapshot() {
     chrome.windows.getLastFocused(),
   ]);
 
+  const activeTabId = lastFocusedWindow?.focused ? activeTabs[0]?.id : undefined;
   const tabItems = [];
   for (const tab of allTabs) {
     const normalizedUrl = normalizeWebUrlFromUrl(tab.url);
@@ -175,30 +246,30 @@ async function collectSnapshot() {
         ? tab.title.trim()
         : domain || normalizedUrl;
     tabItems.push({
+      candidateKey: `tab-${tab.id ?? tabItems.length}`,
+      isActive: activeTabId !== undefined && tab.id === activeTabId,
       normalizedUrl,
       domain,
       displayName,
     });
   }
 
-  const activeUrl = lastFocusedWindow?.focused
-    ? normalizeWebUrlFromUrl(activeTabs[0]?.url)
-    : null;
   const ruleMatchMap = await requestRuleMatches(
     tabItems.map(item => ({
-      candidateKey: item.normalizedUrl,
+      candidateKey: item.candidateKey,
       displayName: item.displayName,
       normalizedTitle: item.normalizedUrl,
       objectType: 'BrowserTab',
       processName,
       domain: item.domain || undefined,
     })),
+    { bridge, plugin, control },
   );
 
   const recordMap = new Map();
   const focusedClassificationKeys = [];
   for (const tabItem of tabItems) {
-    const match = ruleMatchMap.get(tabItem.normalizedUrl) || {
+    const match = ruleMatchMap.get(tabItem.candidateKey) || {
       whitelist: [],
       blacklist: [],
     };
@@ -228,7 +299,7 @@ async function collectSnapshot() {
             domain: tabItem.domain || undefined,
           });
         }
-        if (activeUrl === tabItem.normalizedUrl) {
+        if (tabItem.isActive) {
           focusedClassificationKeys.push(key);
         }
       }
@@ -248,7 +319,7 @@ async function collectSnapshot() {
         domain: tabItem.domain || undefined,
       });
     }
-    if (activeUrl === tabItem.normalizedUrl) {
+    if (tabItem.isActive) {
       focusedClassificationKeys.push(domainKey);
     }
   }
@@ -258,7 +329,8 @@ async function collectSnapshot() {
   return {
     protocolVersion: PROTOCOL_VERSION,
     source: 'browser-extension',
-    plugin: await getPluginMeta(),
+    plugin,
+    controlRevision: control.revision,
     snapshot: {
       records: [...recordMap.values()],
       focusedClassificationKey: uniqueFocusedClassificationKeys[0] || null,
@@ -271,45 +343,43 @@ async function collectSnapshot() {
   };
 }
 
-async function requestRuleMatches(candidates) {
+async function requestRuleMatches(candidates, { bridge, plugin, control }) {
   if (!Array.isArray(candidates) || candidates.length === 0) {
     return new Map();
   }
-  try {
-    const bridge = await getBridgeRequestOptions();
-    const response = await fetch(bridge.endpoint, {
-      method: 'POST',
-      headers: bridge.headers,
-      signal: AbortSignal.timeout(5000),
-      body: JSON.stringify({
-        protocolVersion: PROTOCOL_VERSION,
-        source: 'browser-extension',
-        requestType: 'match-rules',
-        plugin: await getPluginMeta(),
-        candidates,
-      }),
-    });
-    if (!response.ok) {
-      return new Map();
-    }
-    const data = await response.json();
-    if (!data || data.ok !== true || !Array.isArray(data.matches)) {
-      return new Map();
-    }
-    const map = new Map();
-    for (const item of data.matches) {
-      if (!item || typeof item.candidateKey !== 'string') {
-        continue;
-      }
-      map.set(item.candidateKey, {
-        whitelist: Array.isArray(item.whitelist) ? item.whitelist : [],
-        blacklist: Array.isArray(item.blacklist) ? item.blacklist : [],
-      });
-    }
-    return map;
-  } catch {
-    return new Map();
+  await assertCurrentPairing(bridge);
+  const response = await fetch(bridge.endpoint, {
+    method: 'POST',
+    headers: bridge.headers,
+    signal: AbortSignal.timeout(5000),
+    body: JSON.stringify({
+      protocolVersion: PROTOCOL_VERSION,
+      source: 'browser-extension',
+      requestType: 'match-rules',
+      plugin,
+      controlRevision: control.revision,
+      candidates,
+    }),
+  });
+  // Rule failures must not fall back to an unfiltered browser snapshot.
+  if (!response.ok) {
+    throw new Error(`bridge_http_${response.status}`);
   }
+  const data = await response.json();
+  if (!data || data.ok !== true || !Array.isArray(data.matches)) {
+    throw new Error('invalid_rule_response');
+  }
+  const map = new Map();
+  for (const item of data.matches) {
+    if (!item || typeof item.candidateKey !== 'string' ||
+        !Array.isArray(item.whitelist) || !Array.isArray(item.blacklist)) throw new Error('invalid_rule_response');
+    map.set(item.candidateKey, {
+      whitelist: item.whitelist,
+      blacklist: item.blacklist,
+    });
+  }
+  if (candidates.some(candidate => !map.has(candidate.candidateKey))) throw new Error('incomplete_rule_response');
+  return map;
 }
 
 async function pushSnapshot() {
@@ -321,8 +391,11 @@ async function pushSnapshot() {
   try {
     do {
       pushPending = false;
-      const payload = await collectSnapshot();
-      const bridge = await getBridgeRequestOptions();
+      const session = await refreshBrowserControl();
+      const payload = await collectSnapshot(session);
+      if (!payload) continue;
+      const bridge = session.bridge;
+      await assertCurrentPairing(bridge);
       const response = await fetch(bridge.endpoint, {
         method: 'POST',
         headers: bridge.headers,
@@ -331,6 +404,10 @@ async function pushSnapshot() {
       });
       if (!response.ok) throw new Error(`bridge_http_${response.status}`);
     } while (pushPending);
+  } catch (error) {
+    await saveBridgeStatus(error.message === 'browser_control_unsupported' ? 'unsupported' :
+      error.message === 'pairing_required' ? 'pairing-required' : 'error', error.message);
+    throw error;
   } finally {
     pushRunning = false;
     if (pushPending) {
@@ -339,7 +416,8 @@ async function pushSnapshot() {
   }
 }
 
-function queuePush() {
+function queuePush(force = false) {
+  if (!force && Date.now() < pausedUntil) return;
   if (pushQueued) {
     return;
   }
@@ -358,17 +436,17 @@ function ensureHeartbeatAlarm() {
 
 chrome.runtime.onInstalled.addListener(() => {
   ensureHeartbeatAlarm();
-  queuePush();
+  queuePush(true);
 });
 
 chrome.runtime.onStartup.addListener(() => {
   ensureHeartbeatAlarm();
-  queuePush();
+  queuePush(true);
 });
 
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === HEARTBEAT_ALARM) {
-    queuePush();
+    queuePush(true);
   }
 });
 
@@ -377,19 +455,19 @@ chrome.tabs.onRemoved.addListener(() => queuePush());
 chrome.tabs.onCreated.addListener(() => queuePush());
 chrome.tabs.onAttached.addListener(() => queuePush());
 chrome.tabs.onDetached.addListener(() => queuePush());
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
-  if (changeInfo.url || changeInfo.title || changeInfo.status === 'complete') {
-    queuePush();
-  }
-});
+chrome.tabs.onUpdated.addListener(() => queuePush());
 chrome.windows.onFocusChanged.addListener(() => queuePush());
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!message || message.type !== 'sync-now') {
-    return false;
+  if (message?.type === 'get-control-status') {
+    void refreshBrowserControl().then(({ control }) => sendResponse({ ok: true, ...control }))
+      .catch(error => sendResponse({ ok: false, error: error.message }));
+    return true;
   }
-
-  queuePush();
-  sendResponse({ ok: true });
-  return true;
+  if (message?.type === 'sync-now') {
+    queuePush(true);
+    sendResponse({ ok: true });
+    return true;
+  }
+  return false;
 });

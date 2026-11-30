@@ -1,11 +1,12 @@
 {
   "name": "kewu-toolbox",
   "private": true,
-  "version": "2.5.0",
+  "version": "2.5.1",
   "license": "MIT",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
+    "postinstall": "node scripts/rebuild-native.cjs",
     "dev": "concurrently -k \"npm:dev:renderer\" \"npm:dev:electron\"",
     "dev:renderer": "vite",
     "predev:electron": "npm run build:clipboard-listener",
@@ -14,7 +15,7 @@
     "start": "node scripts/launch-electron.cjs",
     "build": "vite build",
     "build:clipboard-listener": "cargo build --manifest-path native/clipboard-listener/Cargo.toml --release",
-    "rebuild:native": "electron-builder install-app-deps",
+    "rebuild:native": "node scripts/rebuild-native.cjs",
     "build:dev": "vite build --mode development",
     "build:desktop": "npm run build:clipboard-listener && npm run rebuild:native && npm run build && electron-builder --win nsis --publish never",
     "prepackage:portable:win": "npm run build:clipboard-listener && npm run rebuild:native",
@@ -28,10 +29,12 @@
     "typecheck": "tsc -b",
     "preview": "vite preview",
     "test": "vitest run",
-    "test:desktop": "node --test \"electron/*.test.cjs\"",
+    "test:desktop": "node --test --test-concurrency=1 \"electron/*.test.cjs\" scripts/window-enumeration-native.test.cjs",
+    "test:native-windows": "node --test scripts/window-enumeration-native.test.cjs",
     "test:ui": "node scripts/audit-ui.cjs",
+    "test:ui:plugins": "node scripts/audit-plugin-manager.cjs --with-server",
     "test:watch": "vitest",
-    "test:release": "node --test scripts/release-policy.test.cjs"
+    "test:release": "node --test scripts/release-policy.test.cjs scripts/patch-get-windows.test.cjs"
   },
   "dependencies": {
     "@hookform/resolvers": "^7.0.9",
@@ -85,7 +88,7 @@
     "uiohook-napi": "^1.5.5",
     "vaul": "^0.9.9",
     "zod": "^4.6.7",
-    "get-windows": "^10.0.0"
+    "get-windows": "10.0.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.0",
@@ -116,6 +119,7 @@
     "@vitejs/plugin-react": "^6.3.0"
   },
   "build": {
+    "beforePack": "scripts/verify-native-window-patch.cjs",
     "appId": "com.kewu.toolbox",
     "productName": "KewuToolbox",
     "executableName": "KewuToolbox",
@@ -148,6 +152,10 @@
       "signAndEditExecutable": true,
       "artifactName": "KewuToolbox-${version}.${ext}",
       "extraResources": [
+        {
+          "from": "browser-extension",
+          "to": "plugins/browser-extension"
+        },
         {
           "from": "build/nsis/kewu-install-data.ps1",
           "to": "data-migration/kewu-install-data.ps1"
